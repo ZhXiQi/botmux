@@ -43,6 +43,8 @@ import type { StreamingCardButtonId } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
+import { buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
+import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
 import { stuckPageSpec } from '../../core/stuck-page-catalog.js';
@@ -778,6 +780,8 @@ export function buildSlashListCard(
     adapterDefaults?: string[];
     delegatedCommands?: string[];
     custom: string[];
+    disabled?: string[];
+    excluded?: string[];
     discovered: { name: string; description?: string }[];
     workingDir: string;
     mcpServers: string[];
@@ -785,7 +789,18 @@ export function buildSlashListCard(
   },
   locale?: Locale,
 ): string {
-  const { cliName, builtin, adapterDefaults = [], custom, discovered, workingDir, mcpServers, discoverySupported = true } = params;
+  const {
+    cliName,
+    builtin,
+    adapterDefaults = [],
+    custom,
+    disabled = [],
+    excluded = [],
+    discovered,
+    workingDir,
+    mcpServers,
+    discoverySupported = true,
+  } = params;
   const asCode = (cmds: string[]) => cmds.map((c) => `\`${c}\``).join('  ');
   const elements: any[] = [];
   if (params.delegatedCommands?.length) {
@@ -821,6 +836,22 @@ export function buildSlashListCard(
     }`,
   });
   elements.push({ tag: 'hr' });
+
+  if (excluded.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: `**${t('slashlist.part_excluded', undefined, locale)}**\n${asCode(excluded)}`,
+    });
+    elements.push({ tag: 'hr' });
+  }
+
+  if (disabled.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: `**${t('slashlist.part_disabled', undefined, locale)}**\n${asCode(disabled)}`,
+    });
+    elements.push({ tag: 'hr' });
+  }
 
   // ④ 自动发现（命令 / skill / 插件）
   const markdownCliName = escapeMd(cliName);
@@ -1307,6 +1338,18 @@ function pushStreamBody(
     }
     elements.push({ tag: 'hr' });
   }
+  if (usage?.taskProgress) {
+    const settledIdle = status === 'idle' && isTaskProgressSettled(usage.taskProgress);
+    const planElements = buildTaskProgressElements(usage.taskProgress, {
+      elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
+      collapsed: settledIdle,
+      locale: locale === 'en' ? 'en' : 'zh',
+      schemaVersion: '1.0',
+    });
+    if (planElements.length > 0) {
+      elements.push(...planElements);
+    }
+  }
   // Native Context / Token usage line (grey, small) when this bot displays usage
   // on the streaming card. Missing metrics are omitted independently by
   // cardUsageFooterSegment; a fully-empty snapshot renders nothing.
@@ -1471,6 +1514,9 @@ export function buildStreamingCard(
       }));
     });
   }
+  if (!adoptMode && !isRemoteCliId(effectiveCliId)) {
+    primaryActions.push(callbackButton(t('card.btn.restart_cli', { cliName }, locale), 'default', { action: 'restart', ...actionBase }));
+  }
   if (adoptMode) {
     if (showTakeover) {
       primaryActions.push(callbackButton(t('card.btn.takeover', undefined, locale), 'default', { action: 'takeover', ...actionBase }));
@@ -1596,7 +1642,7 @@ export function buildStreamingCard(
       'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
       'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session', 'run_card_command',
       'toggle_idle_compact', 'toggle_kimi_expiry_compact', 'toggle_substitute',
-      'stop_turn', 'takeover', 'disconnect', 'close',
+      'stop_turn', 'takeover', 'disconnect', 'restart', 'close',
     ];
     const rank = (button: any): number => {
       const index = order.indexOf(button.value?.action ?? 'terminal');
