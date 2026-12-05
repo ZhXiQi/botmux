@@ -24878,6 +24878,37 @@ switch (command) {
     process.exitCode = await runWecomCommand(process.argv.slice(3));
     break;
   }
+  case 'wechat-openclaw': {
+    const wechatArgs = process.argv.slice(3);
+    if (wechatArgs[0] === 'login') {
+      const { runWechatOpenclawLogin } = await import('./im/wechat-openclaw/login.js');
+      process.exitCode = await runWechatOpenclawLogin(wechatArgs.slice(1));
+      break;
+    }
+    if (wechatArgs[0] === 'reset-sync') {
+      const { runWechatOpenclawResetSync } = await import('./im/wechat-openclaw/debug.js');
+      process.exitCode = await runWechatOpenclawResetSync(wechatArgs.slice(1));
+      break;
+    }
+    if (wechatArgs[0] === 'start' || wechatArgs[0] === 'run') {
+      const { runWechatOpenclawStart } = await import('./im/wechat-openclaw/lifecycle.js');
+      process.exitCode = await runWechatOpenclawStart(wechatArgs.slice(1));
+      break;
+    }
+    if (wechatArgs[0] === 'stop' || wechatArgs[0] === 'halt') {
+      const { runWechatOpenclawStop } = await import('./im/wechat-openclaw/lifecycle.js');
+      process.exitCode = await runWechatOpenclawStop(wechatArgs.slice(1));
+      break;
+    }
+    if (wechatArgs[0] === 'status') {
+      const { runWechatOpenclawStatus } = await import('./im/wechat-openclaw/lifecycle.js');
+      process.exitCode = await runWechatOpenclawStatus(wechatArgs.slice(1));
+      break;
+    }
+    const { runWechatOpenclawGateway } = await import('./im/wechat-openclaw/gateway.js');
+    process.exitCode = await runWechatOpenclawGateway(wechatArgs);
+    break;
+  }
   case 'start-bot': await runFleetMutationCommand('start-bot', () => cmdStartBot(process.argv.slice(3))); break;
   case 'stop-bot': await runFleetMutationCommand('stop-bot', () => cmdStopBot(process.argv.slice(3))); break;
   case 'stop':    await runFleetMutationCommand('stop', cmdStop); break;
