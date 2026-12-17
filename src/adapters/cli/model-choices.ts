@@ -1,4 +1,5 @@
 import type { CliId } from './types.js';
+import { QODER_MODEL_CHOICES } from '../../services/qoder-model-catalog.js';
 
 /** Static model metadata shared by adapters and the Dashboard.
  * Keep this module free of adapter construction, executable lookup and I/O:
@@ -53,6 +54,8 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
   'traex': [
     'Seed-Dogfooding-2.0',
     'Doubao-Seed-2.0-Code',
+    'gpt-6.2-sol',
+    'gpt-6.2-astra',
     'gpt-5.5',
     'gpt-5',
     'o3',
@@ -70,6 +73,8 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
     'kimi-k2.7-code',
   ],
   'grok': [
+    'grok-4.7',
+    'grok-4.7-build-fast',
     'grok-4.6',
     'grok-4.5',
   ],
@@ -89,6 +94,7 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
     'gpt-5.5-ptu',
   ],
   'minimax': [
+    'minimax/MiniMax-M4',
     'minimax/MiniMax-M3.1-Flash',
     'minimax/MiniMax-M3.1-Flash-Preview',
     'minimax/MiniMax-M3',
@@ -101,10 +107,13 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
   // Tier aliases listed by `codebuddy --help` (2.188.0); the concrete model
   // IDs in that same list are accepted too.
   codebuddy: ['default-model', 'deep-model', 'balanced-model', 'fast-model'],
+  qodercli: [...QODER_MODEL_CHOICES],
   'codem': undefined,
   // Personal providers are discovered on demand; never perform I/O here.
   zcode: undefined,
   // Display names accepted by `doubao --model` (2.36). The live list is
   // account-dependent; detectModels() reads it from the CLI on demand.
   doubao: ['Auto', '豆包 2.1 Lite', '豆包 2.1 Pro', 'DeepSeek V4.1 Flash', 'GPT-6.1 Sol', '豆包 2.1 Turbo'],
+  // Local providers and models are discovered on demand via `onlyloops providers --json`.
+  onlyloops: ['auto'],
 };

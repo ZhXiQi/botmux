@@ -206,7 +206,7 @@ export function cliIdOf(rec: InsightRecord): string {
   return String(rec.session.cliId ?? 'unknown');
 }
 
-const CLI_FILTER_ORDER = ['claude-code', 'seed', 'relay', 'aiden', 'codex', 'traex', 'antigravity'];
+const CLI_FILTER_ORDER = ['claude-code', 'seed', 'relay', 'aiden', 'codex', 'traex', 'antigravity', 'qodercli'];
 export function cliCounts(records: InsightRecord[]): Array<{ id: string; count: number }> {
   const m = new Map<string, number>();
   for (const rec of records) {
@@ -430,6 +430,7 @@ export function cleanPromptText(raw: string): string {
     .replace(/<(mentions|attachments|available_bots|system-reminder|quoted_messages|sender)\b[\s\S]*?<\/\1>/g, ' ')
     .replace(/<botmux_reminder>[\s\S]*?<\/botmux_reminder>/g, ' ')
     .replace(/<botmux_formatting>[\s\S]*?<\/botmux_formatting>/g, ' ')
+    .replace(/<botmux_response_style>[\s\S]*?<\/botmux_response_style>/g, ' ')
     .replace(/<\/?(user_message|local-command-[a-z]+)>/g, ' ')
     .replace(/<sender\b[^>]*\/?>/g, ' ')
     .replace(/<mention\b[^>]*\/?>/g, ' ')

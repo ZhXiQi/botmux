@@ -35,7 +35,8 @@ import {
   parseBotDefaultsTab,
   type BotDefaultsTab,
 } from '../src/dashboard/web/bot-defaults.js';
-import { BotAgentSection, BotDefaultsTabs, OwnerGroupFollowControls, readBotDefaultsDeepLink, resolveBotDefaultsTarget } from '../src/dashboard/web/bot-defaults-page.js';
+import { AutoStartControls, BotAgentSection, BotDefaultsTabs, OncallImprovementSection, OwnerGroupFollowControls, readBotDefaultsDeepLink, resolveBotDefaultsTarget } from '../src/dashboard/web/bot-defaults-page.js';
+import { botProfileCapabilities, botProfileTabs } from '../src/dashboard/web/providers/profile.js';
 import { dashboardRoutes, findDashboardRoute } from '../src/dashboard/web/dashboard-routes.js';
 import { INSIGHT_TABS } from '../src/dashboard/web/insight-tabs.js';
 import { NAV_ITEMS, NAV_SUBPAGES, PALETTE_UNINDEXED_ROUTES, type NavItem } from '../src/dashboard/web/nav-items.js';
@@ -72,7 +73,7 @@ function topItem(items: PaletteItem[], query: string): PaletteItem | undefined {
 // 反向扫描读取的区块组件源码：配置项行写在这些组件里。
 const BOT_CONFIG_SOURCE_FILES = [
   'bot-defaults-page.tsx', 'blocked-users-editor.tsx', 'session-env-editor.tsx', 'prompt-cache-editor.tsx',
-  'provider-recovery-editor.tsx',
+  'provider-recovery-editor.tsx', 'execution-concurrency-editor.tsx',
   'traex-auto-model-editor.tsx', 'quiet-preset-section.tsx',
   'wecom-bot-defaults-card.tsx', 'bot-profile-ui.tsx',
 ];
@@ -297,13 +298,22 @@ function renderedBotConfigLabelKeys(sources: string): Set<string> {
   return keys;
 }
 
-function renderedOwnerGroupFollowLabels(): Set<string> {
+function renderedOncallLabels(): Set<string> {
   let renderer!: TestRenderer.ReactTestRenderer;
   act(() => {
-    renderer = TestRenderer.create(createElement(OwnerGroupFollowControls, {
-      bot: { larkAppId: 'cli_palette', ownerGroupFollow: { includeRules: [{ field: 'name', op: 'contains', pattern: 'sample' }] } },
-      patchBot: () => {},
-    }));
+    const bot = { larkAppId: 'cli_palette', ownerGroupFollow: { includeRules: [{ field: 'name', op: 'contains', pattern: 'sample' } as const] } };
+    renderer = TestRenderer.create(createElement('div', null,
+      createElement(OwnerGroupFollowControls, { bot, patchBot: () => {}, flat: true }),
+      createElement(AutoStartControls, { bot, putCardPref: async () => ({ ok: true, status: 200, body: {} }), flat: true }),
+      createElement(OncallImprovementSection, {
+        active: false, patchBot: () => {}, bot: {
+          ...bot, defaultOncall: { enabled: true, workingDir: '/workspace', since: 0 },
+          oncallSelfImprovement: { enabled: true, time: '18:00', timezone: 'Asia/Shanghai', teamRole: true,
+            playbookSkillName: 'oncall-playbook', skillPaths: [],
+            analyzer: { kind: 'openai-compatible', endpoint: 'https://example.test/v1', model: 'fixture' } },
+        },
+      }),
+    ));
   });
   const labels = new Set(renderer.root.findAll(node => typeof node.type === 'string').flatMap(node => [
     ...node.children.filter(child => typeof child === 'string'), node.props['aria-label'], node.props.placeholder,
@@ -320,12 +330,15 @@ const NOT_CONFIG_LABELS: ReadonlyMap<string, string> = new Map([
   ['sessionEnv.valueLabel', '同上，环境变量弹窗里的值字段名'],
   ['botDefaults.sgTagRepairAllLabel', '飞书授权流程里一次性「顺便补齐」勾选，repairAll 只用于当次调用、不持久化为 bot 配置'],
   ['botDefaults.autoStartExcludedChatsHelp', '排除群文本框上方的说明文案，不是配置项；其入口 autoStartExcludedChats 是可展开 <button>，扫描器不识别 button 标签，登记需新增扫描规则，另行跟进'],
+  ['botDefaults.autoWorktreeNotifyHelp', '自动 worktree 提示开关下方的说明文案与 FieldTitle 帮助气泡，不是独立配置项；设置行标签 botDefaults.autoWorktreeNotify 已登记进 working-dir 区块 fieldKeys'],
+  ['botDefaults.autoWorktreeNotifyInherited', 'Agent 工作区模板未显式设置提示偏好时的「保留各 Bot 当前偏好」状态说明，不是配置项；显式设置时落到已登记的 botDefaults.autoWorktreeNotify'],
   ['botDefaults.quotaFallbackKinds', '额度回退条件的小组标题；各条件行已经登记，标题不另增同义搜索项'],
   ['botDefaults.ownerReminderStates', '主人提醒状态的小组标题；搜索落到已登记的主人提醒配置行'],
-  ['botDefaults.sectionAutoStart', '自动启动的小组标题；搜索落到已登记的入群和新话题启动配置行'],
+  ['botDefaults.oncallImproveCurrentBotCliHelp', '当前 Bot CLI 选项的资格说明；搜索入口是已登记的分析器区块'],
+  ['botDefaults.oncallImproveUseFollow', '自我改进筛选模式下的复用开关；搜索入口是已登记的扫描范围'],
 ]);
 
-const BOT_CONFIG_KEY_NAMESPACES = ['botDefaults.', 'sessionEnv.', 'quietPreset.', 'promptCache.', 'providerRecovery.', 'roles.', 'blocked.'];
+const BOT_CONFIG_KEY_NAMESPACES = ['botDefaults.', 'sessionEnv.', 'quietPreset.', 'promptCache.', 'providerRecovery.', 'executionConcurrency.', 'roles.', 'blocked.'];
 
 /**
  * 企业微信分支换掉的可见标签 → ⌘K 落到同一行 / 同一格子所用的已登记键。
@@ -446,8 +459,8 @@ describe('⌘K index coverage', () => {
       BOT_DEFAULTS_SECTIONS.filter(section => section.tab === tab && !section.tile).map(section => section.id),
     )]));
     /** 一张资料卡五个分类面板里的格子；只读的运行状态格不进设置索引，但里面不能有可编辑控件。 */
-    const panelTiles = (source: string, card: string, panelStart: (tab: BotDefaultsTab) => string) => {
-      const starts = BOT_DEFAULTS_TABS.map(tab => ({ tab, at: source.indexOf(panelStart(tab)) }));
+    const panelTiles = (source: string, card: string, tabs: readonly BotDefaultsTab[], panelStart: (tab: BotDefaultsTab) => string) => {
+      const starts = tabs.map(tab => ({ tab, at: source.indexOf(panelStart(tab)) }));
       expect(starts.every(entry => entry.at > 0), card).toBe(true);
       return starts.map(({ tab, at }, index) => {
         const end = starts[index + 1]?.at ?? source.indexOf('</BotProfileLayout>', at);
@@ -472,7 +485,8 @@ describe('⌘K index coverage', () => {
     // 飞书资料卡：格子与各平台共用的登记一一对应（缺登记、缺落点 id、登记了却没有格子都红），且不允许
     // 平台专属格子（data-provider-only，或登记表里标了 provider 的区块）。
     // 面板已改为 LazyTabPanel 懒挂载（id 传给组件，运行时仍渲染为 bd-panel-<tab>），按组件开头定位。
-    const larkPanels = panelTiles(componentSource(page, 'BotDefaultsCard'), 'BotDefaultsCard', tab => `<LazyTabPanel id="${tab}"`);
+    const larkPanels = panelTiles(componentSource(page, 'BotDefaultsCard'), 'BotDefaultsCard', botProfileTabs(botProfileCapabilities('lark')),
+      tab => tab === 'oncall' ? 'id="bd-panel-oncall"' : `<LazyTabPanel id="${tab}"`);
     const tiles: string[] = [];
     for (const { tab, tiles: found } of larkPanels) {
       expect(found.length, tab).toBeGreaterThan(0);
@@ -486,7 +500,8 @@ describe('⌘K index coverage', () => {
     // 企业微信资料卡复用同一套区块：它自己挂的格子都得带同分类里已登记的区块 id。企业微信专属格子
     // （WecomNativeTiles 按分类挂出、登记表里标了 provider: 'wecom'）的 id 是按分类拼出来的，读文本看不到；
     // 它们的落点与 ⌘K 条目由 dashboard-bot-config-palette-landing 渲染真实卡片逐项校验。
-    for (const { tab, tiles: found } of panelTiles(componentSource(wecomCardSource(), 'WecomBotDefaultsCard'), 'WecomBotDefaultsCard', tab => `id="bd-panel-${tab}"`)) {
+    for (const { tab, tiles: found } of panelTiles(componentSource(wecomCardSource(), 'WecomBotDefaultsCard'), 'WecomBotDefaultsCard',
+      botProfileTabs(botProfileCapabilities('wecom')), tab => `id="bd-panel-${tab}"`)) {
       const registeredHere = registeredByTab.get(tab)!;
       const misplaced = found.filter(tile => !registeredHere.has(tile.id));
       expect(misplaced.map(tile => tile.id), `WecomBotDefaultsCard/${tab}`).toEqual([]);
@@ -506,12 +521,27 @@ describe('⌘K index coverage', () => {
   it('every Bot config section heading uses a translation key that is in the section index', () => {
     const titleKeys = new Set(BOT_DEFAULTS_SECTIONS.map(section => section.titleKey));
     const headings: string[] = [];
-    for (const file of ['bot-defaults-page.tsx', 'wecom-bot-defaults-card.tsx', 'blocked-users-editor.tsx', 'bot-profile-ui.tsx']) {
+    // 标题可能写在随区块拆分出的组件里（oncall-traces）；h3 上的 data-oc-section
+    // 等导航属性不影响“这是区块标题”的判定。
+    const headingFiles = ['bot-defaults-page.tsx', 'wecom-bot-defaults-card.tsx', 'blocked-users-editor.tsx', 'bot-profile-ui.tsx', 'oncall-traces.tsx'];
+    for (const file of headingFiles) {
       const source = readBotConfigSource(file);
-      // 区块标题是 `<h3 className="bd-section-title">` 或不带属性的 `<h3>`；弹窗里的 h3 带自己的 id / class，不算。
-      headings.push(...[...source.matchAll(/<h3(?: className="bd-section-title")?>([\s\S]*?)<\/h3>/g)]
-        .filter(match => !(file === 'bot-profile-ui.tsx' && match[1] === '{props.title}'))
-        .map(match => match[1]!));
+      // 区块标题是带 bd-section-title class 的 <h3>，或不带 class/id 的裸 <h3>（含
+      // oncall-improve-title 特例）；弹窗/阅读器里带其它 id/class 或动态标题的 h3 不算。
+      headings.push(...[...source.matchAll(/<h3\b([^>]*)>([\s\S]*?)<\/h3>/g)]
+        .filter(match => {
+          const attrs = match[1] ?? '';
+          const body = match[2]!;
+          const isSectionTitle = /className="bd-section-title"/.test(attrs)
+            || /^\s*$/.test(attrs)
+            || /\bid="oncall-improve-title"/.test(attrs);
+          if (!isSectionTitle) return false;
+          if (file === 'bot-profile-ui.tsx' && body === '{props.title}') return false;
+          // Trace 阅读器的动态会话标题，不是设置区块标题。
+          if (file === 'oncall-traces.tsx' && body.trim() === '{title}') return false;
+          return true;
+        })
+        .map(match => match[2]!));
       for (const tag of openingTags(source, 'BotSettingSection')) {
         // 只读运行状态格（不进设置索引）里的标题豁免；判断的是真正包住它的那个 section。
         if (/\bdata-runtime-status\b/.test(enclosingSection(source, tag.start)?.body ?? '')) continue;
@@ -540,7 +570,18 @@ describe('⌘K index coverage', () => {
       }
       return key ?? `(literal) ${body.trim()}`;
     });
-    expect(keys.filter(key => !titleKeys.has(key)), 'section headings missing from BOT_DEFAULTS_SECTIONS').toEqual([]);
+    // OncallWorkbench 自动化 tab 内部子面板的标题（filters/test/greeting/command/exclusions）。
+    // 它们不是 BOT_DEFAULTS_SECTIONS 里的顶级设置区块（顶级的 follow/reply 仍用
+    // botDefaults.oncallV2*Section 键），由工作台导航/落点测试覆盖；这里只要求译文存在。
+    const WORKBENCH_PANE_HEADING_KEYS = new Set([
+      'oncallBoard.filters', 'oncallBoard.test', 'oncallBoard.greeting',
+      'oncallBoard.command', 'oncallBoard.exclusions',
+    ]);
+    expect(keys.filter(key => !titleKeys.has(key) && !WORKBENCH_PANE_HEADING_KEYS.has(key)), 'section headings missing from BOT_DEFAULTS_SECTIONS').toEqual([]);
+    for (const key of WORKBENCH_PANE_HEADING_KEYS) {
+      expect(zh(key), key).not.toBe(key);
+      expect(en(key), key).not.toBe(key);
+    }
     // 平台分支的标题：飞书那一支已在上面按登记表校验；企业微信那一支必须逐条登记、两种语言都有译文。
     expect(variants.sort(), 'provider heading variants').toEqual([...PROVIDER_HEADING_VARIANTS].sort());
     for (const [variant] of variants) {
@@ -553,7 +594,7 @@ describe('⌘K index coverage', () => {
   // 守的是「登记的配置项键拼错 / 已删 / 不是看得见的标签」——那样落地时按文字找不到那一行。
   it('every indexed Bot config title and option exists in both locales and is rendered as a label', () => {
     const rendered = renderedBotConfigLabelKeys(readBotConfigSources());
-    const followLabels = renderedOwnerGroupFollowLabels();
+    const oncallLabels = renderedOncallLabels();
     for (const section of BOT_DEFAULTS_SECTIONS) {
       for (const key of [section.titleKey, ...(section.fieldKeys ?? []), ...(section.legacyFieldKeys ?? [])]) {
         expect(zh(key), key).not.toBe(key);
@@ -563,8 +604,7 @@ describe('⌘K index coverage', () => {
       // 配置项不在扫描的源码里，由 dashboard-bot-config-palette-landing 渲染真实卡片逐项校验落点。
       if (section.provider) continue;
       for (const key of section.fieldKeys ?? []) {
-        const renderedInFollowEditor = key.startsWith('botDefaults.ownerGroupFollow') && followLabels.has(t(key));
-        expect(rendered.has(key) || renderedInFollowEditor, key).toBe(true);
+        expect(rendered.has(key) || (section.tab === 'oncall' && oncallLabels.has(t(key))), key).toBe(true);
       }
       for (const key of section.legacyFieldKeys ?? []) {
         // A legacy link is intentionally not a visible field. If the UI starts
@@ -618,7 +658,7 @@ describe('⌘K index coverage', () => {
   it('every rendered Bot config label is indexed in BOT_DEFAULTS_SECTIONS fieldKeys or titleKey', () => {
     // 只校验全部区块的并集，不校验键登在了哪个区块：登错区块这里仍是绿的，深链会落到错的 tile 而找不到那一行。
     // 按区块渲染范围逐块校验另行跟进。
-    const indexedKeys = new Set(BOT_DEFAULTS_SECTIONS.flatMap(section => [section.titleKey, ...(section.fieldKeys ?? []), ...(section.legacyFieldKeys ?? [])]));
+    const indexedKeys = new Set(BOT_DEFAULTS_SECTIONS.flatMap(section => [section.titleKey, ...(section.fieldKeys ?? []), ...(section.legacyFieldKeys ?? []), ...(section.aliasKeys ?? [])]));
     const rendered = [...renderedBotConfigLabelKeys(readBotConfigSources())]
       .filter(key => BOT_CONFIG_KEY_NAMESPACES.some(prefix => key.startsWith(prefix)));
     const unindexed = rendered.filter(key => !indexedKeys.has(key) && !NOT_CONFIG_LABELS.has(key) && !PROVIDER_LABEL_VARIANTS.has(key));
@@ -902,9 +942,10 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
     class FakeEl {
       parent: FakeEl | null = null;
       children: FakeEl[] = [];
-      constructor(readonly tag: string, readonly classes: string[] = [], readonly text = '', readonly id = '') {}
+      constructor(readonly tag: string, readonly classes: string[] = [], readonly text = '', readonly id = '', readonly attrs: Record<string, string> = {}) {}
       add(...kids: FakeEl[]): this { for (const kid of kids) { kid.parent = this; this.children.push(kid); } return this; }
       get textContent(): string { return this.text + this.children.map(kid => kid.textContent).join(''); }
+      getAttribute(name: string): string | null { return this.attrs[name] ?? null; }
       matches(selector: string): boolean {
         return selector.split(',').map(part => part.trim()).some(part => (part.startsWith('.') ? this.classes.includes(part.slice(1)) : this.tag === part));
       }
@@ -947,6 +988,25 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
       const root = new FakeEl('main').add(tabButton);
       const result = resolveBotDefaultsTarget({ tab: 'security', section: section('codex-auth'), field: null }, doc(root), zh);
       expect(result).toEqual({ target: tabButton, block: 'center', missing: zh('botDefaults.sectionCodexAuth') });
+    });
+
+    it('lands migrated automation fields back in the Working Directory tile for non-Oncall profiles', () => {
+      // 国际版 Lark / apiOnly 形态下 normalizeDeepLinkForBot 把链接校正回 working-dir，
+      // 但 field 仍是从 Oncall 区块迁来的自动接待键；resolver 要在 Working Directory 格子里
+      // 按控件形状（这里是「自动排除群」开关按钮）找到行，而不是报「当前 Bot 不显示」。
+      const label = zh('botDefaults.autoStartExcludedChats');
+      const toggle = new FakeEl('button', ['btn-sm'], label);
+      const tile = new FakeEl('section', ['bd-tile'], '', botDefaultsSectionDomId('working-dir'))
+        .add(new FakeEl('section', ['bd-section']).add(
+          new FakeEl('h4', ['bd-subsection-title'], zh('botDefaults.sectionAutoStart')),
+          toggle,
+        ));
+      const root = new FakeEl('main').add(new FakeEl('button', [], '', 'bd-tab-common'), tile);
+      const link = { tab: 'common' as const, section: section('working-dir'), field: 'botDefaults.autoStartExcludedChats' };
+      const result = resolveBotDefaultsTarget(link, doc(root), zh, 'lark');
+      expect(result.missing).toBeNull();
+      expect(result.block).toBe('center');
+      expect(result.target).toBe(toggle);
     });
 
     it('finds a section that shares its tile with another one by its heading', () => {

@@ -37,6 +37,11 @@ export const WECOM_PRUNE_INTERVAL_MS = 10 * 60 * 1000;
 
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 
+/** Admission checks the same cutoff as pruning, even between two sweeps. */
+export function recentGroupInput(at: unknown, now: number): boolean {
+  return finite(at) && at <= now && at + WECOM_TASK_RETENTION_MS > now;
+}
+
 /**
  * Prune when due: the first tick of a process prunes, later ones once
  * WECOM_PRUNE_INTERVAL_MS has passed since the last prune. Never on a halted
@@ -154,6 +159,22 @@ export function pruneWecomState(state: State, now: number, taskRetentionMs: numb
     }
     delete native.conversationTypes;
     delete native.knownUsers;
+    // A group nobody wrote in for a task retention period: a hand-over there
+    // waits until someone writes again.
+    for (const [chatId, at] of Object.entries(native.seenGroups ?? {})) {
+      if (!recentGroupInput(at, now)) {
+        delete native.seenGroups![chatId];
+      }
+    }
+    // A group hand-over's receipt outlives its task by the de-duplication period;
+    // its source settles it within minutes, so no replay comes later.
+    for (const [requestId, receipt] of Object.entries(native.peerReceipts ?? {})) {
+      if (receipt.operation === 'mention'
+        && !(receipt.taskKey && state.tasks[receipt.taskKey])
+        && (!finite(receipt.at) || receipt.at + WECOM_DEDUPE_RETENTION_MS <= now)) {
+        delete native.peerReceipts![requestId];
+      }
+    }
   }
 
   if (state.nativeAsks) {

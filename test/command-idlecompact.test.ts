@@ -200,6 +200,7 @@ vi.mock('../src/utils/user-token.js', () => ({
   generateAuthUrl: vi.fn(),
   getTokenStatus: vi.fn(),
   resolveUserToken: vi.fn(),
+  resolveUserTokenWithScopes: vi.fn(async () => null),
   DOC_COMMENT_OAUTH_SCOPES: [],
   FEED_GROUP_OAUTH_SCOPES: [],
 }));
@@ -248,7 +249,7 @@ vi.mock('../src/setup/bot-config-editor.js', () => ({
   resolveCliId: vi.fn(),
   findInvalidAllowedUserEntries: vi.fn(() => []),
 }));
-vi.mock('../src/core/closed-session-card.js', () => ({ buildClosedSessionCard: vi.fn() }));
+vi.mock('../src/core/closed-session-card.js', () => ({ buildClosedSessionCardAsync: vi.fn() }));
 vi.mock('../src/setup/cli-selection.js', () => ({ ttadkConfigModelChoices: vi.fn(() => []) }));
 vi.mock('../src/core/session-activity.js', () => ({
   publishAttentionPatch: vi.fn(),

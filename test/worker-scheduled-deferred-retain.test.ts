@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { PiSubmitReadyGate } from '../src/adapters/cli/pi-submit-ready.js';
 import { submitTuiTextInput } from '../src/utils/tui-input-delivery.js';
 import { WebTerminalInputWireState } from '../src/core/web-terminal-input-controller.js';
 import { readFileSync } from 'node:fs';
@@ -326,6 +327,76 @@ describe('deferred scheduled input retired while its write-edge admission is pen
     }
   });
 
+  it.each(['coalesce', 'STOP'] as const)('TraeX picker early refusal after %s retirement adds no failure settlement', async retire => {
+    const { h, item: runA, rejections } = scheduledHarness(['allow', 'allow', 'allow', 'allow'], true);
+    h.scope.lastInitConfig.cliId = 'traex';
+    const authority = useRealTurnAuthority(h.scope);
+    Object.assign(h.scope, {
+      holdNativeInputForHardBlock: vi.fn(),
+      emitTurnTerminal: vi.fn(),
+      dropFailedBridgeMark: vi.fn(),
+    });
+    let releasePrecheck!: () => void;
+    let markParked!: () => void;
+    const parked = new Promise<void>(resolve => { markParked = resolve; });
+    const precheck = new Promise<void>(resolve => { releasePrecheck = resolve; });
+    const submittedTexts: string[] = [];
+    const submit = h.scope.cliAdapter.writeInput.getMockImplementation()!;
+    h.scope.cliAdapter.writeInput.mockImplementation(async (...args: any[]) => {
+      const result = await submit(...args);
+      if (result?.submitted === true) submittedTexts.push(args[1]);
+      return result;
+    });
+    h.scope.cliAdapter.writeInput.mockImplementationOnce(async () => {
+      markParked();
+      await precheck;
+      return {
+        submitted: false,
+        submissionDisposition: 'untouched' as const,
+        failureReason: 'picker refused before beforeSubmit',
+      };
+    });
+    const flushA = h.flush();
+    await parked;
+    expect(h.scope.pendingMessages).toEqual([runA]);
+
+    const turnB = scheduledTurnId('b');
+    const runB = {
+      content: 'run B', turnId: turnB, queueAfterActiveTurn: true,
+      scheduledRun: { taskId: 'a1b2c3d4', runId: 'run-2', turnId: turnB, trigger: 'scheduler' },
+    };
+    if (retire === 'coalesce') {
+      h.scope.pendingMessages.push(runB);
+      loadWorkerFunction<() => void>('coalescePendingScheduledInputs', h.scope)();
+      expect(h.scope.pendingMessages).toEqual([runB]);
+    } else {
+      loadWorkerFunction<() => void>('discardScheduledBacklogForStop', h.scope)();
+      expect(h.scope.pendingMessages).toEqual([]);
+    }
+    expect(rejections(runA.turnId)).toBe(1);
+
+    releasePrecheck();
+    await flushA;
+    expect(preparedFor(h.scope, runA.turnId)).toEqual(NOT_PREPARED);
+    expect(rejections(runA.turnId)).toBe(1);
+    expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+    expect(h.scope.holdNativeInputForHardBlock).not.toHaveBeenCalled();
+    expect(h.scope.send.mock.calls.filter(([event]: [any]) =>
+      event.type === 'user_notify' || event.type === 'turn_terminal')).toEqual([]);
+
+    if (retire === 'coalesce') {
+      expect(submittedTexts).toEqual(['run B']);
+      expect(preparedFor(h.scope, turnB)).toEqual(PREPARED_ONCE);
+      expect(authority.snapshot()).toMatchObject({ turnId: turnB, started: true });
+      expect(rejections(turnB)).toBe(0);
+    } else {
+      expect(submittedTexts).toEqual([]);
+      expect(authority.snapshot()).toBeUndefined();
+      expect(h.scope.cliGenerationTurnWrites).toBe(0);
+    }
+    expect(h.scope.pendingMessages).toEqual([]);
+  });
+
   it('an admitted deferred run that keeps its queue ownership is prepared once, at beforeSubmit', async () => {
     const { h, item: runA } = scheduledHarness(['allow', 'allow'], true);
     const authority = useRealTurnAuthority(h.scope);
@@ -402,6 +473,8 @@ const liveIdleDetector = {
  * against inert stand-ins; the worker state the queue and generation live in
  * is the harness's own. */
 function killCliPreservingQueue(scope: Record<string, any>) {
+  // Keep the real startup gate constructor out of the generic inert teardown proxy.
+  scope.PiSubmitReadyGate = PiSubmitReadyGate;
   const inert: any = new Proxy(function inertService() {}, {
     get: (_target, key) => (key === Symbol.toPrimitive ? () => 0 : inert),
     apply: () => inert,
@@ -416,6 +489,7 @@ function killCliPreservingQueue(scope: Record<string, any>) {
   loadWorkerFunction<(opts: { preservePending: boolean }) => void>('killCli', teardownScope)({ preservePending: true });
   // No stand-in leaked into the worker state the next flush reads.
   expect(Object.values(scope)).not.toContain(inert);
+  expect(scope.piSubmitReadyGate.shouldHold()).toBe(false);
 }
 
 describe('deferred scheduled input interrupted during the adapter precheck', () => {

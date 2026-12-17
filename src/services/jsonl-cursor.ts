@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import {
   closeSync,
   constants,
@@ -18,6 +19,8 @@ export interface JsonlScanOptions {
   endOffset?: number;
   chunkSize?: number;
   expectedStat?: Stats;
+  /** Reject malformed complete lines before decoding. A pending tail may end mid-codepoint. */
+  strictUtf8?: boolean;
   onLine?: (line: string, lineStart: number) => void;
   onError?: (error: unknown) => void;
 }
@@ -54,6 +57,7 @@ function scanJsonlFromOpenFd(fd: number, fromOffset: number, opts: JsonlScanOpti
         const line = lineBuffers.length === 1
           ? lineBuffers[0]
           : Buffer.concat(lineBuffers, lineBytes);
+        if (opts.strictUtf8 && !isUtf8(line)) throw new Error(`Invalid UTF-8 in JSONL line at byte ${lineStartOffset}`);
         opts.onLine?.(line.toString('utf8'), lineStartOffset);
         searchFrom = nl + 1;
         lineStartOffset += lineBytes + 1;
@@ -263,8 +267,10 @@ export type JsonlDrainStep =
    *  have idle-time work (releasing a held candidate) branch on this. */
   | { kind: 'idle'; start: number; reset: boolean; window: JsonlDrainWindow; newOffset: number }
   /** Nothing readable: file missing, stat failed, or shrunk under 'hold'.
-   *  `newOffset` is the offset the caller should report back. */
-  | { kind: 'skip'; reason: 'missing' | 'unreadable' | 'shrunk'; newOffset: number };
+   *  `newOffset` is the offset the caller should report back. When identity
+   *  tracking is requested, a successfully statted shrunk file also reports
+   *  its device/inode so a driver can distinguish replacement from truncation. */
+  | { kind: 'skip'; reason: 'missing' | 'unreadable' | 'shrunk'; newOffset: number; fileIdentity?: string };
 
 /** Shared preamble of the `drain*` functions: existence check, stat, shrink
  *  policy, then {@link readJsonlWindow}. fs errors from the read propagate. */
@@ -282,7 +288,12 @@ export function beginJsonlDrain(path: string, fromOffset: number, opts: JsonlDra
   let start = fromOffset;
   let reset = false;
   if (size < start) {
-    if (opts.onShrink === 'hold') return { kind: 'skip', reason: 'shrunk', newOffset: fromOffset };
+    if (opts.onShrink === 'hold') {
+      return {
+        kind: 'skip', reason: 'shrunk', newOffset: fromOffset,
+        ...(opts.trackFileIdentity ? { fileIdentity: jsonlFileIdentity(stat) } : {}),
+      };
+    }
     start = 0;
     reset = true;
   }

@@ -80,14 +80,15 @@ const CONSUMERS: Record<string, Rule> = {
     count: 2,
   },
   // ── user surfaces: must render refusal AND residual ──────────────────────
-  'core/dismiss-command.ts::dismissSessionGroup::closeSession': {
+  'core/dismiss-command.ts::closeOwnSession::closeSession': {
     category: 'user_surface',
-    why: '/dismiss returns refusal/residual details to the command handler and '
-      + 'preserves the group unless closure is known and clean; test/dismiss-command.test.ts covers both.',
+    why: '/dismiss resident-session close: the caller consumes refusal, unknown-session '
+      + 'and residual outcomes, surfaces their details and preserves the group unless closure is clean.',
+    count: 2,
   },
   'core/dismiss-command.ts::closeOne::closeSession': {
     category: 'user_surface',
-    why: '/dismiss co-resident sessions of this bot: a refusal, unknown session or residual is '
+    why: '/dismiss ordinary/co-resident local close: a refusal, unknown session or residual is '
       + 'reported per session and keeps both the resident session and the group.',
   },
   'core/command-handler.ts::handleCommand::closeSession': {
@@ -131,6 +132,14 @@ const CONSUMERS: Record<string, Rule> = {
       + 'replays the residual.',
     count: 2,
   },
+  'core/dashboard-ipc-server.ts::stop::closeSession': {
+    category: 'infrastructure',
+    why: 'The administrative capacity route reuses closeSession with its exact token; it returns the whole refused/residual outcome and occupied snapshot, never an accounting reset.',
+  },
+  'core/worker-pool.ts::work::closeSession': {
+    category: 'infrastructure',
+    why: 'The administrative stop wrapper retains refusal/residual and timeout outcomes, releases only the captured token after independently confirmed teardown, and returns the complete close result.',
+  },
   'core/dashboard-ipc-server.ts::closeCurrentGeneration::closeSession': {
     category: 'infrastructure',
     why: 'The close route returns the complete refusal/residual result unchanged; this wrapper only captures the pool-selected generation release ticket.',
@@ -152,11 +161,13 @@ const CONSUMERS: Record<string, Rule> = {
     why: 'Returns close_failed / closed_with_residual to the sweep; a refusal is '
       + 'never reported as closed.',
   },
-  'core/session-manager.ts::restoreActiveSessions::closeSession': {
+  'core/session-manager.ts::restoreActiveSessionsBeforeCapacityReady::closeSession': {
     category: 'background',
-    why: 'Restore CLI-mismatch and durable prepared-Mojo recovery: a refusal '
-      + 'quarantines the row instead of leaving it active-but-unregistered.',
-    count: 2,
+    why: 'Restore CLI-mismatch, durable prepared-Mojo recovery and interrupted '
+      + 'TMates close-fence recovery: a refusal/throw is logged and the row is '
+      + 'fenced (quarantine marker + retained closingStep) for an explicit /close '
+      + 'retry instead of being counted as closed or falling back to a normal reattach.',
+    count: 3,
   },
   'core/session-manager.ts::resumeSession::closeSession': {
     category: 'user_surface',
@@ -331,6 +342,16 @@ const CONSUMERS: Record<string, Rule> = {
       + 'the remote control resolver settles the control as not_applied for retry while '
       + 'the proof owner is abandoned/retried. The user-facing orphaned card is emitted '
       + 'by the resolver through the control outbox, not by this close call itself.',
+  },
+  'daemon.ts::workerPump::closeSession': {
+    category: 'background',
+    why: 'Programmatic internal-task cancellation sweep with no user surface. The '
+      + 'lifecycle closeSession is invoked with awaitWorkerExit plus the exact '
+      + 'onExecutionStopped generation fence so native protocol teardown is owned '
+      + 'before row removal; an unconfirmed outcome returns "reconcile" and is '
+      + 'logged while durable reconciliation keeps the stop pending for recovery, '
+      + 'and a rejection is logged by the catch. The never-started reserved branch '
+      + 'only calls sessionStore.closeSession (the store row, not the lifecycle sink).',
   },
 };
 

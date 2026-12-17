@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { isDutyOwnerTurn } from '../../../utils/duty-turn.js';
 import { controlCsrfHeaders } from '../control-csrf.js';
 import { CREATE_IMAGE_TYPES, CREATE_IMAGE_MAX_COUNT, CREATE_IMAGE_MAX_BYTES, CREATE_IMAGE_MAX_TOTAL_BYTES, imageFileDataUrl } from '../image-upload.js';
@@ -132,17 +132,47 @@ function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: b
   </button>;
 }
 
-export function AssistantComposer({ history }: { history: ReturnType<typeof usePrivateHistory> }) {
+export type AssistantHistory = ReturnType<typeof usePrivateHistory>;
+
+/**
+ * Draft state for the private-assistant editor. Lifted to the unified composer
+ * so the draft survives the transition between the status-loading fallback
+ * `AssistantComposer` and the shell's embedded `AssistantEditor` (different
+ * tree positions would otherwise remount the editor and lose unsent text).
+ */
+export interface AssistantDraft {
+  text: string;
+  setText: (value: string) => void;
+  attachments: File[];
+  setAttachments: Dispatch<SetStateAction<File[]>>;
+  allowPublish: boolean;
+  setAllowPublish: (value: boolean) => void;
+  attachmentError: string;
+  setAttachmentError: (value: string) => void;
+}
+
+export function useAssistantDraft(): AssistantDraft {
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<File[]>([]);
   const [allowPublish, setAllowPublish] = useState(false);
   const [attachmentError, setAttachmentError] = useState('');
+  return { text, setText, attachments, setAttachments, allowPublish, setAllowPublish, attachmentError, setAttachmentError };
+}
+
+export function AssistantEditor({ history, ownerActions, embedded = false, draft }: {
+  history: AssistantHistory;
+  ownerActions: boolean;
+  embedded?: boolean;
+  draft?: AssistantDraft;
+}) {
+  const internalDraft = useAssistantDraft();
+  const { text, setText, attachments, setAttachments, allowPublish, setAllowPublish, attachmentError, setAttachmentError } = draft ?? internalDraft;
   const [reading, setReading] = useState(false);
   const composer = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const { view, error, sending, request } = history;
   const disabled = !view || sending || reading;
-  const mayPublish = allowPublish && view?.canAgentPublish === true;
+  const mayPublish = ownerActions && allowPublish && view?.canAgentPublish === true;
   const canSend = !disabled && (!!text.trim() || (!mayPublish && attachments.length > 0));
   function addFiles(files: File[]) {
     if (!files.length || sending || reading) return;
@@ -174,24 +204,12 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
     } catch { setAttachmentError('读取附件失败，请重新选择'); }
     finally { setReading(false); }
   }
-  return <div className="user-bridge-composer">
-    <div className="user-bridge-header guidance-header">
-      <label htmlFor="history-assistant-input" title={view?.active?.question}>{view?.active ? '当前正在处理：' + view.active.question : '与助手私聊 · 仅后台可见'}</label>
-      {view?.active?.target && view.active.replyDestination && <div className="guidance-queue" role="group" aria-label="消息队列">
-        <div className="guidance-queue-summary">
-          <span>{view.active.queued} 条{view.active.replyDestination === 'dashboard' ? '后台' : '飞书'}消息可引导</span>
-          <span>{view.active.replyDestination === 'dashboard' ? '答复留在后台'
-            : view.canAgentPublish === false ? '答复优先发到飞书私聊' : '答复发回原群或话题'}</span>
-        </div>
-        <button type="button" title="用排队消息引导当前轮" aria-label="用排队消息引导当前轮" disabled={sending}
-          onClick={() => void request('guide', { target: view.active!.target })}>↑</button>
-      </div>}
-    </div>
-    <div className="guidance-editor">
+  return <>
+    <div className={`guidance-editor${embedded ? ' is-embedded' : ''}`} data-testid={embedded ? 'assistant-editor' : undefined}>
       {attachments.length > 0 && <div className="guidance-image-previews">{attachments.map((file, i) =>
         <AttachmentPreview key={i} file={file} disabled={sending || reading}
           remove={() => setAttachments(prev => prev.filter((_, index) => index !== i))} />)}</div>}
-      <textarea ref={composer} id="history-assistant-input" className="user-bridge-textarea" rows={2} maxLength={8000}
+      <textarea ref={composer} id="history-assistant-input" className="user-bridge-textarea" rows={embedded ? 1 : 2} maxLength={8000}
           onPaste={e => {
             if (sending || reading) return;
             const items = Array.from(e.clipboardData.items ?? []);
@@ -212,7 +230,7 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
           <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="m20 11-8 8a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8" /></svg>
           添加文件
         </button>
-        {view?.canAgentPublish && <label className="guidance-publish-permission">
+        {ownerActions && view?.canAgentPublish && <label className="guidance-publish-permission">
           <input type="checkbox" checked={mayPublish} disabled={disabled}
             onChange={e => setAllowPublish(e.target.checked)} />
           允许本轮代发到原群或话题
@@ -225,5 +243,45 @@ export function AssistantComposer({ history }: { history: ReturnType<typeof useP
     {(error || view?.error) && <div className="user-bridge-error" role="alert">{error || view?.error}
       <button type="button" onClick={() => void request('open')}>刷新</button></div>}
     {view?.busy && <span className="user-bridge-header" role="status">等待助手回复…</span>}
+  </>;
+}
+
+export function AssistantQueueStrip({ history, compact = false }: {
+  history: AssistantHistory;
+  compact?: boolean;
+}) {
+  const { view, sending, request } = history;
+  if (!view?.active) return null;
+  return <div className={`guidance-queue${compact ? ' is-compact' : ''}`} role="group" aria-label="消息队列">
+    <div className="guidance-queue-summary">
+      <span>{view.active.queued} 条{view.active.replyDestination === 'dashboard' ? '后台' : '飞书'}消息可引导</span>
+      {!compact && <span>{view.active.replyDestination === 'dashboard' ? '答复留在后台'
+        : view.canAgentPublish === false ? '答复优先发到飞书私聊' : '答复发回原群或话题'}</span>}
+    </div>
+    {view.active.target && <button type="button" title="用排队消息引导当前轮" aria-label="用排队消息引导当前轮" disabled={sending}
+      onClick={() => void request('guide', { target: view.active!.target })}>↑ 引导</button>}
+  </div>;
+}
+
+export function AssistantComposer({ history, ownerActions, draft }: {
+  history: AssistantHistory;
+  ownerActions: boolean;
+  draft?: AssistantDraft;
+}) {
+  const { view, sending, request } = history;
+  return <div className="user-bridge-composer">
+    <div className="user-bridge-header guidance-header">
+      <label htmlFor="history-assistant-input" title={view?.active?.question}>{view?.active ? '当前正在处理：' + view.active.question : '与助手私聊 · 仅后台可见'}</label>
+      {ownerActions && view?.active?.target && view.active.replyDestination && <div className="guidance-queue" role="group" aria-label="消息队列">
+        <div className="guidance-queue-summary">
+          <span>{view.active.queued} 条{view.active.replyDestination === 'dashboard' ? '后台' : '飞书'}消息可引导</span>
+          <span>{view.active.replyDestination === 'dashboard' ? '答复留在后台'
+            : view.canAgentPublish === false ? '答复优先发到飞书私聊' : '答复发回原群或话题'}</span>
+        </div>
+        <button type="button" title="用排队消息引导当前轮" aria-label="用排队消息引导当前轮" disabled={sending}
+          onClick={() => void request('guide', { target: view.active!.target })}>↑</button>
+      </div>}
+    </div>
+    <AssistantEditor history={history} ownerActions={ownerActions} draft={draft} />
   </div>;
 }

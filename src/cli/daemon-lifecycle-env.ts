@@ -38,6 +38,12 @@ export const DAEMON_ENV_KEYS = [
   'BOTMUX_TERMINAL_ROUTE_HOST',
   'BOTMUX_TERMINAL_ROUTE_PORT',
   'BOTMUX_DAEMON_IPC_BASE_PORT',
+  // Optional loopback port range for hosted lark-cli's per-invocation proxy.
+  // Non-secret and consumed in the session runner, so it must survive both the
+  // fleet lifecycle snapshot and the worker/pane transport. In particular, a
+  // session-origin restart must re-read an edited ~/.botmux/.env value and must
+  // clear a removed one rather than retaining the old daemon's port range.
+  'BOTMUX_LARK_TOOL_PROXY_PORTS',
   'BOTMUX_DASHBOARD_PUBLIC_READONLY',
   // Closed local companion control surface. The values are lifecycle settings:
   // start/restart flags override them in inherited env; ~/.botmux/.env keeps
@@ -89,6 +95,9 @@ export const DAEMON_ENV_KEYS = [
   'BOTMUX_REPLICA_TTL_MS',
   'BOTMUX_REPLICA_MAX_SESSIONS',
   'BOTMUX_REPLICA_LOAD_SKEW_THRESHOLD',
+  'BOTMUX_REPLICA_NODE_RETENTION_MS',
+  'BOTMUX_REPLICA_CONTROL_RETENTION_MS',
+  'BOTMUX_REPLICA_GC_INTERVAL_MS',
   'BOTMUX_FORWARD_FOLLOWUP_WAIT_MS',
   // Per-step sender display-name lookup budget. Must ride the file snapshot:
   // unlike a shell start, a restart issued from inside a session (or a
@@ -107,12 +116,13 @@ export const DAEMON_ENV_KEYS = [
   // default.
   'BOTMUX_WORKTREE_CREATE_TIMEOUT_MS',
   // Bot↔Bot mention-loop breaker cap consumed by src/services/bot-loop-breaker.ts
-  // (resolveBotLoopLimit; default 6, valid integer 1..1000). Same file-authority
-  // requirement as the budgets above: the breaker runs inside the daemon and a
-  // restart issued from a session inherits the old daemon's value while the
-  // daemon's dotenv load never overrides an inherited key. Without this entry an
-  // edited ~/.botmux/.env value is ignored on that restart path and deleting the
-  // key can never restore the default cap.
+  // (parseBotLoopLimitEnv/resolveBotLoopBreaker; default 100, valid integer 1..10000).
+  // Same file-authority requirement as the budgets above: the breaker runs inside
+  // the daemon and a restart issued from a session inherits the old daemon's
+  // value while the daemon's dotenv load never overrides an inherited key.
+  // Without this entry an edited ~/.botmux/.env value is ignored on that restart
+  // path and deleting the key can never restore the default cap. The explicit
+  // enabled switch lives in config.json / Dashboard, not in this env var.
   'BOTMUX_BOT_LOOP_LIMIT',
   // Extra source addresses accepted by the local-peer ring of the internal
   // HMAC endpoints (utils/loopback-peers.ts): hosts whose kernel reports a
@@ -141,6 +151,14 @@ export const DAEMON_ENV_KEYS = [
   // overrides inherited keys), and deleting the key cannot restore unset.
   'BOTMUX_PREVIEW_ACTION_HOOK',
   'BOTMUX_ON_SESSION_CLOSE_HOOK',
+  // Opt-in runtime launch plugin (core/agent-runtime.ts), an absolute module
+  // path. The worker deletes it before spawning the CLI, so a restart issued
+  // from a session never inherits it: without this entry such a restart only
+  // kept it if the daemon's own dotenv load happened to find it, and a value
+  // set only in the starting shell was silently lost, so sessions launched
+  // unwrapped. An unset key resolves to '' and runtimePluginSetting() treats
+  // blank as off.
+  'BOTMUX_RUNTIME_PLUGIN',
 ] as const;
 
 export type DaemonEnvKey = (typeof DAEMON_ENV_KEYS)[number];

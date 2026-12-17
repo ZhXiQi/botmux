@@ -1,9 +1,9 @@
 // 第一个 import：测试围栏（unit-setup / bun-test-fence）没生效时整个文件直接拒跑。
 import './helpers/require-fenced-data-dir.js';
 import { describe, expect, it, vi } from 'vitest';
-import { accessSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { accessSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
 // Tests run as root here, where a real permission check always passes.
 // `require` inside the factory, not the vitest-only `importOriginal` argument:
@@ -28,6 +28,7 @@ import {
 } from '../src/global-config.js';
 import { config } from '../src/config.js';
 import { validateGlobalTaskRoutingConfig } from '../src/core/task-routing/model.js';
+import { normalizeOpenApiBaseUrl } from '../src/im/lark/open-api-base-url.js';
 import {
   applySettingsWrite,
   resolveGroupCreationSettings,
@@ -44,10 +45,14 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
   const settingsView: ResolvedDashboardSettingsView = {
     groupNamePrefix: '',
     worktreeRoot: '',
+    sessionTmpRoot: '',
+    sessionTmpIdleMaxDays: 0,
     publicReadOnly: false,
+    trustLocalPeer: false,
     openTerminalInFeishu: false,
     enableLocalCliOpen: false,
     localCliOpenMode: 'attach',
+    sessionTitleMode: 'task',
     chatBotDiscovery: true,
     cardBrandLabel: true,
     herdrTraexPlugin: { enabled: false, source: '', ref: '', recommendedSource: '', recommendedRef: '' },
@@ -70,8 +75,10 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     vcMeetingAgent: { enabled: true },
     workflow: { enabled: true },
     sessionCleanup: { enabled: false, olderThanHours: 168, intervalMinutes: 60 },
+    executionConcurrency: null,
     promptCache: null,
     providerRecovery: null,
+    compiledWiki: null,
     multiTopic: { enabled: true },
     taskRouting: { enabled: false },
     maintenance: {},
@@ -107,6 +114,17 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
       if (!validated.ok) return validated;
       storedGlobal.taskRouting = validated.value ?? undefined;
       return { ok: true as const, value: storedGlobal.taskRouting };
+    }),
+    writeGlobalLarkOpenApiBaseUrls: vi.fn((patch) => {
+      const next = { ...(storedGlobal.larkOpenApiBaseUrls ?? {}) } as Record<string, unknown>;
+      for (const brand of ['feishu', 'lark'] as const) {
+        if (!Object.hasOwn(patch, brand)) continue;
+        const value = patch[brand];
+        if (value === null || value === '') delete next[brand];
+        else next[brand] = value;
+      }
+      storedGlobal.larkOpenApiBaseUrls = next;
+      return next;
     }),
     mergeMaintenanceConfig: vi.fn((patch) => {
       Object.assign(storedMaintenance, patch);
@@ -210,6 +228,32 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ worktreeRoot: null });
   });
 
+  it('writes a trimmed sessionTmpRoot and normalizes the historical default to unset', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-session-tmp-root-'));
+    try {
+      const deps = makeDeps();
+      const r = await applySettingsWrite({ sessionTmpRoot: ` ${dir} ` }, deps);
+      expect(r.ok).toBe(true);
+      expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ sessionTmpRoot: dir });
+
+      const historical = join(homedir(), '.cache', 'botmux', 'session-tmp');
+      const resetDeps = makeDeps();
+      const reset = await applySettingsWrite({ sessionTmpRoot: historical }, resetDeps);
+      expect(reset.ok).toBe(true);
+      expect(resetDeps.mergeGlobalConfig).toHaveBeenCalledWith({ sessionTmpRoot: null });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('writes a positive idle threshold and omits the default zero from persistence', async () => {
+    const deps = makeDeps();
+    expect((await applySettingsWrite({ sessionTmpIdleMaxDays: 7 }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ sessionTmpIdleMaxDays: 7 });
+    expect((await applySettingsWrite({ sessionTmpIdleMaxDays: 0 }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ sessionTmpIdleMaxDays: null });
+  });
+
   it('writes publicReadOnly toggle and echoes the resolved snapshot', async () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ publicReadOnly: true }, deps);
@@ -217,6 +261,20 @@ describe('applySettingsWrite happy paths', () => {
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ publicReadOnly: true });
     expect(deps.mergeMaintenanceConfig).not.toHaveBeenCalled();
     expect(deps.resolveDashboardSettings).toHaveBeenCalledOnce();
+  });
+
+  it('writes trustLocalPeer toggle and rejects non-boolean values', async () => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ trustLocalPeer: true }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ trustLocalPeer: true });
+
+    const badString = await applySettingsWrite({ trustLocalPeer: 'true' }, makeDeps());
+    expect(badString.ok).toBe(false);
+    if (!badString.ok) expect(badString.error).toBe('invalid_trustLocalPeer');
+
+    const badNumber = await applySettingsWrite({ trustLocalPeer: 1 }, makeDeps());
+    expect(badNumber.ok).toBe(false);
   });
 
   it('writes openTerminalInFeishu toggle', async () => {
@@ -231,6 +289,19 @@ describe('applySettingsWrite happy paths', () => {
     const r = await applySettingsWrite({ enableLocalCliOpen: true }, deps);
     expect(r.ok).toBe(true);
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ enableLocalCliOpen: true });
+  });
+
+  it('updates only the dashboard title mode and rejects unknown modes before writing', async () => {
+    const deps = makeDeps();
+    for (const sessionTitleMode of ['original', 'summary', 'task']) {
+      expect((await applySettingsWrite({ sessionTitleMode }, deps)).ok).toBe(true);
+      expect(deps.mergeDashboardConfig).toHaveBeenLastCalledWith({ sessionTitleMode });
+    }
+    expect(await applySettingsWrite({ sessionTitleMode: 'generate', publicReadOnly: true }, deps))
+      .toEqual({ ok: false, error: 'invalid_sessionTitleMode' });
+    expect(await applySettingsWrite({ sessionTitleMode: 'summary', repoPickerMode: 'invalid' }, deps))
+      .toEqual({ ok: false, error: 'invalid_repoPickerMode' });
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledTimes(3);
   });
 
   it('writes localCliOpenMode enum', async () => {
@@ -689,6 +760,70 @@ describe('applySettingsWrite — validation errors', () => {
       expect(r.ok).toBe(false);
       if (r.ok) throw new Error('expected failure');
       expect(r.error).toBe('invalid_worktreeRoot');
+      expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects invalid sessionTmpRoot values, BOTMUX_HOME boundaries and symlink aliases', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-session-tmp-root-invalid-'));
+    const botmuxHome = join(homedir(), '.botmux');
+    const linked = join(dir, 'linked-botmux-home');
+    const file = join(dir, 'not-a-dir');
+    const nonempty = join(dir, 'ordinary-nonempty');
+    const shared = join(dir, 'shared-root');
+    mkdirSync(botmuxHome, { recursive: true });
+    mkdirSync(nonempty, { recursive: true, mode: 0o700 });
+    writeFileSync(join(nonempty, 'unrelated'), 'keep');
+    mkdirSync(shared, { recursive: true, mode: 0o755 });
+    symlinkSync(botmuxHome, linked, 'junction');
+    writeFileSync(file, '');
+    const configuredData = process.env.SESSION_DATA_DIR;
+    const configuredHome = configuredData ? resolve(configuredData, '..') : botmuxHome;
+    try {
+      for (const sessionTmpRoot of [
+        42, null, 'relative/dir', '~other/tmp', resolve('/'), join(dir, 'missing'), file,
+        nonempty, shared,
+        botmuxHome, join(botmuxHome, 'scratch'), linked, join(linked, 'scratch'),
+        configuredHome, join(configuredHome, 'scratch'),
+      ]) {
+        const deps = makeDeps();
+        const r = await applySettingsWrite({ sessionTmpRoot }, deps);
+        expect(r.ok, String(sessionTmpRoot)).toBe(false);
+        if (!r.ok) expect(r.error).toBe('invalid_sessionTmpRoot');
+        expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects an unwritable sessionTmpRoot and invalid idle thresholds', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-session-tmp-root-unwritable-'));
+    vi.mocked(accessSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    });
+    try {
+      const deps = makeDeps();
+      const r = await applySettingsWrite({ sessionTmpRoot: dir }, deps);
+      expect(r).toEqual({ ok: false, error: 'invalid_sessionTmpRoot' });
+      expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+      for (const sessionTmpIdleMaxDays of [-1, 1.5, Number.POSITIVE_INFINITY, '7', null]) {
+        const invalid = await applySettingsWrite({ sessionTmpIdleMaxDays }, makeDeps());
+        expect(invalid).toEqual({ ok: false, error: 'invalid_sessionTmpIdleMaxDays' });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not persist a valid sessionTmpRoot when a later field is invalid', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-session-tmp-root-atomic-'));
+    try {
+      const deps = makeDeps();
+      const r = await applySettingsWrite({ sessionTmpRoot: dir, repoPickerMode: 'invalid' }, deps);
+      expect(r).toEqual({ ok: false, error: 'invalid_repoPickerMode' });
       expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1223,6 +1358,35 @@ describe('applySettingsWrite — oauthRedirectBase', () => {
   }
 });
 
+describe('applySettingsWrite — larkOpenApiBaseUrls', () => {
+  it('writes and clears brand-scoped origins through the locked writer', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ larkOpenApiBaseUrls: { feishu: 'https://open-api.example.com/' } }, deps)).toMatchObject({ ok: true });
+    expect(deps.writeGlobalLarkOpenApiBaseUrls).toHaveBeenCalledWith({ feishu: 'https://open-api.example.com/' });
+    expect(await applySettingsWrite({ larkOpenApiBaseUrls: { lark: '' } }, deps)).toMatchObject({ ok: true });
+    expect(deps.writeGlobalLarkOpenApiBaseUrls).toHaveBeenLastCalledWith({ lark: '' });
+  });
+
+  it.each(['feishu', 'lark'] as const)('rejects an invalid %s origin without writing', async brand => {
+    const write = vi.fn((patch: { feishu?: unknown; lark?: unknown }) => {
+      try { normalizeOpenApiBaseUrl(patch[brand]); }
+      catch { throw new Error(`invalid_larkOpenApiBaseUrls_${brand}`); }
+      return {};
+    });
+    const deps = makeDeps({ writeGlobalLarkOpenApiBaseUrls: write });
+    const result = await applySettingsWrite({ larkOpenApiBaseUrls: { [brand]: 'https://open-api.example.com/path' } }, deps);
+    expect(result).toEqual({ ok: false, error: `invalid_larkOpenApiBaseUrls_${brand}` });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
+  it('rejects a non-object settings block', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ larkOpenApiBaseUrls: 'https://open-api.example.com' }, deps))
+      .toEqual({ ok: false, error: 'invalid_larkOpenApiBaseUrls' });
+    expect(deps.writeGlobalLarkOpenApiBaseUrls).not.toHaveBeenCalled();
+  });
+});
+
 // httpProxy 是二进制自更新从 GitHub Releases 下载时的出站代理（release-download 用它建
 // CONNECT 隧道，且总是以明文 HTTP 连代理）。只收 http://[user:pass@]host[:port]，凭证允许，
 // https:// / 路径 / query 拒。
@@ -1493,6 +1657,25 @@ describe('applySettingsWrite providerRecovery', () => {
   });
 });
 
+describe('applySettingsWrite executionConcurrency', () => {
+  it('validates and replaces the global layer, and clears it with null', async () => {
+    const deps = makeDeps();
+    const value = { enabled: true, defaultPerInitiator: 2, totalPerBot: 4,
+      perInitiator: { ou_example: 1 }, maxQueuedSessions: 20, maxWaitMs: 30_000 };
+    expect((await applySettingsWrite({ executionConcurrency: value }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({ executionConcurrency: value });
+    expect((await applySettingsWrite({ executionConcurrency: null }, deps)).ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenLastCalledWith({ executionConcurrency: null });
+  });
+
+  it('rejects invalid limits instead of writing an unlimited fallback', async () => {
+    const deps = makeDeps();
+    expect(await applySettingsWrite({ executionConcurrency: { enabled: true, totalPerBot: -1 } }, deps))
+      .toEqual({ ok: false, error: 'invalid_executionConcurrency' });
+    expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+});
+
 describe('applySettingsWrite promptCache', () => {
   it('writes a normalized block and clears it with null', async () => {
     const deps = makeDeps();
@@ -1540,9 +1723,18 @@ describe('applySettingsWrite sessionCleanup', () => {
     });
   });
 
-  it('rejects an unsupported olderThanHours', async () => {
+  it.each([336, 720])('accepts the long thresholds (%s)', async hours => {
     const deps = makeDeps();
-    const r = await applySettingsWrite({ sessionCleanup: { olderThanHours: 12 } }, deps);
+    const r = await applySettingsWrite({ sessionCleanup: { enabled: true, olderThanHours: hours } }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeGlobalConfig).toHaveBeenCalledWith({
+      sessionCleanup: expect.objectContaining({ enabled: true, olderThanHours: hours }),
+    });
+  });
+
+  it.each([12, 100])('rejects an unsupported olderThanHours (%s)', async hours => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ sessionCleanup: { olderThanHours: hours } }, deps);
     expect(r).toEqual({ ok: false, error: 'invalid_sessionCleanup_olderThanHours' });
     expect(deps.mergeGlobalConfig).not.toHaveBeenCalled();
   });

@@ -85,6 +85,7 @@ Two bots, one on Claude Code and one on Codex:
 | Track spend and get budget alerts | `pricing`, `budget` (see [Spend and budget](#budget)) |
 | Remind the owner when a session keeps waiting on a person | `sessionOwnerReminder` (see [Waiting and no-progress reminders](#reminders)) |
 | Use international Lark | `brand: "lark"` |
+| Route only this Bot through a custom OpenAPI gateway | `openApiBaseUrl` |
 
 ## Required
 
@@ -94,6 +95,8 @@ Two bots, one on Claude Code and one on Codex:
 | `larkAppSecret` | Feishu app App Secret |
 
 The optional `brand` says which platform the app belongs to: `feishu` (default, Feishu in China) or `lark` (international Lark). API hosts and authorization links follow it. `botmux setup` detects it and writes it for you. A bot is bound to one tenant; to switch platforms, set up another bot.
+
+The optional `openApiBaseUrl` overrides OpenAPI and WS handshake origins for this Bot only, for example `"openApiBaseUrl": "https://open-api.example.com"`. It takes precedence over brand environment variables, user global settings, and platform defaults without affecting other Bots or the official console host. Use `/botconfig set openApiBaseUrl https://open-api.example.com` to set it and `/botconfig unset openApiBaseUrl` to clear it. Saving hot-switches Client/WSClient immediately without restarting or interrupting sessions; manual `bots.json` edits are picked up by the daemon's 30-second reconciliation. See [Global settings](/en/global-settings#custom-openapi-base-urls) for full precedence and URL validation.
 
 ## CLI and model
 
@@ -117,6 +120,7 @@ The optional `brand` says which platform the app belongs to: `feishu` (default, 
 | `cliConfigDir` | Claude Code only: launch with `CLAUDE_CONFIG_DIR=<dir>`, so settings, login and transcripts all come from that directory. New sessions only |
 | `disableCliBypass` | `true` stops botmux from adding approval-bypass flags such as `--yolo` and `--dangerously-*` |
 | `promptCache` | Claude Code only: prompt-cache lifetime and idle keep-alive, e.g. `{"ttl":"1h","keepalive":{"enabled":true}}`. Fields you leave out follow the global setting; off by default |
+| `claudeCode` | Claude Code only: opt-in MCP isolation, e.g. `{"isolation":{"strictMcpConfig":true,"allowedMcpServers":["my-server"]}}`. Strict mode passes `--strict-mcp-config` with an `--mcp-config` allowlist built from the named servers plus the botmux gateway server. Named servers must be defined in the top-level user-scope `mcpServers` of the CLI config file (`~/.claude.json`, or `<cliConfigDir>/.claude.json`); project/local-scoped servers (the default `claude mcp add` scope) are not read and fail the spawn. Off by default |
 | `providerRecovery` | Claude Code only: continue automatically after a transient model-service failure, e.g. `{"enabled":true,"maxWaitMinutes":30}`. Fields you leave out follow the global setting; off by default. See [Global settings: auto-continue after provider failures](/global-settings#provider-recovery) |
 | `skillInjection` | How botmux's built-in skills reach the CLI: `prompt` (per session), `global` (installed into the CLI's global skills dir), or `off`. If unset, it follows the global setting, which defaults to `prompt`. See [Skills](/en/skill-cli) |
 | `customPassthroughCommands` | Extra slash commands passed through to the CLI, e.g. `["/export"]`. Entries that would clash with botmux's own commands are dropped. `/list-slash-command` shows the full list. See [Slash commands](/en/slash-commands) |
@@ -184,7 +188,7 @@ With `quotaFallbackChain`, when a session hits a quota limit the same bot moves 
 | Field | Description |
 |------|------|
 | `enabled` | Only `true` turns it on |
-| `kinds` | `usage` (usage cap) and/or `rate` (rate limit); both if omitted. Claude Code quota exhaustion is only recognized as `rate`, so with `usage` alone Claude never switches |
+| `kinds` | `usage` (usage cap) and/or `rate` (rate limit); both if omitted. Claude Code quota exhaustion is only recognized as `rate`, so with `usage` alone Claude never switches. The optional `refusal` (API safety refusal) is off by default and must be listed explicitly; see below |
 | `steps` | Ordered switch steps, each with a `cliId`; omit `model` to use that CLI's default model. A step that stays on the same CLI must name a model |
 | `notice` | Only decides where two progress notices go: the "retrying" notice while a rate limit without a reset time is retried on the same CLI, and "switched". `thread` (default; omitted or `null`) posts in the current topic; `owner-dm` only DMs the bot owner (see `ownerOpenId`) and posts nothing in the topic, starting the DM with the session title (or the first 8 characters of the session ID when it has none); `owner-dm` reuses the topic only when the session's immutable first-sender record proves the 1:1 peer is the owner (an ordinary owner DM); sessions that cannot prove the peer (for example a scheduled task targeting another user's p2p chat) fail closed by DMing the owner instead of posting to that chat; `off` only logs. Without a bot owner nothing is sent and only a log line is written. An unknown value logs a warning and falls back to `thread`, and the chain stays on; the dashboard refuses to save one. The failed-switch resend notice, the quota notice and the backup-bot handoff are unaffected and still go to the topic. Note: with `owner-dm` / `off`, the group sees no feedback during the few minutes of same-CLI retries |
 
@@ -195,6 +199,26 @@ Good to know:
 - The continued request runs as its original sender and replies in the original topic; once the switch is done a notice is sent as set by `notice` (in the topic by default). When the switch cannot start (for example a newer message is already waiting, or the original sender is unknown), the usual owner notice and backup-bot handoff happen instead.
 - A different CLI starts with its own local sign-in and without this bot's `env`. The chain cannot return to a CLI it has left.
 - A session only moves forward and never switches back; it stays on its step across daemon restarts. New sessions start from the bot's own configuration.
+
+**Switch the model on an API safety refusal (`refusal`, off by default)**
+
+On an API safety refusal Claude Code first falls back between its own models; when that is refused too and the turn ends on the refusal error, the session stops there. With `refusal` in `kinds`, that turn moves on to the next step's model instead:
+
+```json
+"quotaFallbackChain": {
+  "enabled": true,
+  "kinds": ["usage", "rate", "refusal"],
+  "steps": [{ "cliId": "claude-code", "model": "<another model on the same endpoint>" }]
+}
+```
+
+- Only the turn's final result counts: the refusal error record Claude Code writes to its transcript (an API error with `stop_reason` `refusal`). A turn that fell back mid-way and then answered does not switch; a model declining in an ordinary reply does not switch; a gateway that rewrites the refusal into a plain error, leaving no such structured record, does not switch either.
+- Only the model changes, on the same CLI: when the next step is another CLI, nothing switches and the original error stays. Resuming the native conversation and continuing the interrupted request work as for a quota switch, and the topic notice says the switch from one model to the other was caused by a safety refusal.
+- When the switch takes over, the refused turn posts no failure card; the topic shows the switch notice and the continued answer. Only turns in a Lark topic switch: turns from HTTP calls, async triggers or duty runs do not, and their callers get the failure as usual.
+- When the switch does not go ahead (for example a newer message is already waiting, or the original sender is unknown), the turn fails as usual, exactly as without `refusal`; when a newer message arrives after the old CLI has already exited, the topic says this turn was not continued so it can be resent.
+- The notice of a successful refusal switch follows `notice` like a quota switch; a failed switch, or a turn not continued because a newer message arrived mid-switch, asks for a resend and stays in the topic whatever `notice` says.
+- At most one refusal switch per turn: if the new model refuses this turn too, or resuming fails (for example the endpoint does not accept the earlier conversation), the error stays with the user with the usual failure notice (the owner is mentioned when the resume cannot start); the chain is not walked any further.
+- **Once on, the whole conversation is sent to the service behind the next model** (for example another model behind the `ANTHROPIC_BASE_URL` gateway). Use it where false refusals are common and that is acceptable.
 
 ### Quota handoff {#quota-fallback}
 
@@ -348,6 +372,7 @@ Requirements and limits:
 | Field | Description |
 |------|------|
 | `backendType` | Session backend: `tmux` (default), `zellij` (≥ 0.44), `herdr`, `zmx`, `hc` (Linux or macOS, explicit opt-in, bring your own herdr-core ≥ 0.1.19), `pty`. If a persistent backend like tmux isn't available on the machine, you get a card asking you to install it; botmux never silently falls back to pty. `pty` is used only when set explicitly, and its sessions don't survive a daemon restart. See [tmux backend](/en/tmux), [ZMX backend](/en/zmx), [hc backend](/en/hc) |
+| `herdrIdlePollMaxMs` | `herdr` backend only: the cap (ms) the screen-read interval doubles up to while the pane is unchanged. Default 5000, accepts 500–120000; an invalid value is ignored and the default kept. New output, a new message or a status change returns it to 500 ms at once. Raise it (e.g. 30000) when one machine keeps many sessions live, to cut herdr child processes; the trade-off is that output an idle session produces on its own can reach the chat up to that much later. Adopted external panes are not affected and stay at 5000. Applies to new sessions |
 | `launchShell` | Shell used to launch the CLI, overriding the daemon's `$SHELL`. Use `zsh` / `bash` / `fish` / `sh` or an absolute path. For when the login shell's rc file does something like `exec zsh` and the session never starts (you see `parse error` in the terminal). Once set, put PATH, nvm and so on in that shell's rc file (`~/.config/fish/config.fish` for fish). Applies to new tmux / zellij / zmx / hc sessions |
 | `lang` | UI language `zh` / `en`; falls back to the `BOTMUX_LANG` / `LANG` environment variables |
 | `p2pMode` | DM mode: `chat` (default, one continuous session), `thread` (each DM message starts its own session), `group` (each DM message gets its own session group). See [Group modes](/en/group) |
@@ -355,6 +380,7 @@ Requirements and limits:
 | `regularGroupMentionMode` | When an @ is required: `always` (default), `topic`, `never`, `ambient`. Override per group with `/mention-mode`. See [Mention mode](/en/mention-mode) |
 | `maxLiveWorkers` | Max sessions kept live at once, default 30. Beyond that, the least recently used sessions are suspended (background processes exit to free memory; the next message resumes them) |
 | `idleSuspendMinutes` | Suspend a session after it has been idle this many minutes. Unset by default, meaning idle sessions never time out |
+| `idleAutoCompact` | Default and notices for idle auto-compact ([`/idlecompact`](/en/slash-commands)), e.g. `{"enabled":true,"minutes":50,"notify":"compacted"}`. `enabled` / `minutes` (1–59, default 55) apply only to sessions that have no setting of their own; a session set with `/idlecompact on\|off\|minutes` or the card button (an explicit off included) keeps its own. `notify` applies to all of this bot's sessions: `all` (default, every notice), `compacted` (no "skipped, context too small" notice; completed compacts and failures still posted), `none` (nothing posted, log only). Unset fields inherit the [global setting](/en/global-settings#idle-auto-compact); with neither layer set it behaves as before: off by default, every notice posted |
 | `env` | Environment variables for this bot's sessions, `{ "KEY": "value" }`. See [GLM / third-party providers](#glm-provider) above and [Session environment](#session-env) below |
 | `envUnset` | Inherited variable names to remove from this bot's sessions, e.g. `["HTTPS_PROXY"]`. `PATH` / `HOME` and botmux-reserved variables can't be removed |
 | `envPolicy` | Process environment inheritance. Inherits the host environment by default; `strict` keeps only a baseline plus the names you list. See [Strict process environment](#strict-env) below |
@@ -558,8 +584,8 @@ What the cards look like and what each switch does: see [Live streaming cards](/
 | `hiddenStreamingCardButtons` | Hide buttons on the live card: `output`, `terminal`, `writeLink`, `compact`, `stop`, `close`. E.g. `["terminal", "writeLink", "close"]`. Also `/botconfig set hiddenStreamingCardButtons terminal,close` |
 | `streamingCardCommandButtons` | Claude Code sessions only: up to 4 extra live-card buttons, each typing one fixed slash command into the session, e.g. `[{"label": "📊 Context", "command": "/context"}]`. `label` is at most 24 characters; `command` must be a single-line slash command. A click while the session is busy is queued and sent once it is free; it is not sent (and the session says so) if the session switches conversation, the buttons change, or the clicker loses operate permission in the meantime. Unset by default: the card is unchanged. See [Live streaming card](/en/cards#command-buttons) |
 | `claudeEffortApplyNow` | Claude Code only: after an effort pick on the live card, an idle session reloads in place (`--resume`, conversation kept) so the new effort applies right away. Off by default: the pick is saved for this session and applies at its next launch |
-| `claudeAdvisorButton` | Claude Code only: a **🧠 Advisor** button on the live card that types `/advisor <claudeAdvisorButtonModel>` into the session; once Claude Code reports the advisor set, the card says Advisor is on. Off by default. See [Live streaming card](/en/cards#advisor-button) |
-| `claudeAdvisorButtonModel` | Model the Advisor button passes to `/advisor`, such as `fable`, `opus`, `sonnet` or a full model id. Default `opus` |
+| `claudeAdvisorButton` | Claude Code only: an Advisor dropdown on the live card (follow default / on / off) that applies to that session only and never changes Claude Code's global settings; a pick reloads the session in place (conversation kept). Off by default. See [Live streaming card](/en/cards#advisor-picker) |
+| `claudeAdvisorButtonModel` | Advisor model the dropdown's **On** uses, such as `fable`, `opus`, `sonnet` or a full model id. Default `opus` |
 | `pinStreamingCard` | `true` pins the current live status card; off by default. A failed pin doesn't affect anything else. Turn it off for one group with `/card pin off` |
 | `streamingCardAutoTitle` | Prefer the manual session title or the CLI's native AI-summarized title (Antigravity, Claude Code / Aiden / Seed / Relay [Genius is currently excluded], and Codex) in the live card header and follow updates as the CLI refreshes its summary; off by default. Until a title is available the header falls back to the current-turn user input; reading local metadata adds no model calls. Codex adopt/external historical sessions without a replayable native-title event keep the fallback instead of backfilling an existing title. Configurable in Dashboard card behavior, via `/botconfig set streamingCardAutoTitle on`, or `botmux setup add/edit --streaming-card-auto-title true` |
 | `cotEnabled` | On by default: show the model's thinking and tool calls live as a native Feishu "thinking" message. Turn off for one group with `/cot off` |
@@ -591,9 +617,11 @@ The footer is the small line at the bottom of an answer card: signature, model, 
 | --- | --- | --- |
 | `replyFooterEnabled` | on | Master switch for the whole footer (including the divider and voice button) |
 | `replyFooterBrand` | on | Brand signature, still subject to `brandLabel` and the global signature switch |
+| `replyFooterConsole` | on | Platform console entry in the footer; appears only with remote access on, a bound central platform, and the brand signature shown. Turning it off does not affect remote terminal access |
 | `replyFooterModel` | on | Model name, reasoning effort and backend tier in final reply footers and the progress summary of unified Feishu cards |
 | `replyFooterUsage` | on | Usage in the footer; only shows with `usageDisplay: "footer"` |
 | `replyFooterRecipients` | on | "Sent to" and its @ notification; @-mentions in the body are unaffected |
+| `replyFooterSession` | off | First 8 characters of the session ID, e.g. `sid: a1b2c3d4`. Omitted when no session ID is available |
 | `replyFooterVoice` | on | The "voice summary" button when a voice service is configured |
 | `showReplyTiming` | off | Wait and run time; omitted when no reliable timing is available |
 
@@ -731,7 +759,14 @@ To turn it on:
 1. Dashboard: enable "Zero injection" in "Bot Config → Advanced".
 2. `bots.json`: set `"promptInjection": "none"` on the bot; set `"default"` or remove the field to go back.
 
-For existing sessions, use "Update prompt mode for existing sessions" on the Dashboard's Bot Config page. It targets all bots by default, or multiple selected bots. Running sessions cold-update after their tasks and replies settle, then resume the same native conversation. Dormant and closed sessions save the new mode; manually paused sessions stay paused. Results are shown per session, failed launches retry, and pending updates survive daemon restarts. The change applies to future input and keeps native conversation history. New sessions use the bot's defaults.
+There are two entry points for existing sessions; the target mode is listed in a confirmation dialog before submission:
+
+- **One bot**: in Bot Config → Advanced → Zero injection, use "Apply to existing sessions" to update that bot's sessions to its saved mode.
+- **Agent scope**: when an agent manages zero injection, save and sync it in Agent Config → Zero injection, then use the same button to update every linked and synced bot.
+
+For the one-bot and agent entries, the server re-derives the scope from the latest saved configuration and compares it with the confirmed snapshot, asking for re-confirmation if the mode or linked bots changed. Running sessions cold-update after their tasks and replies settle, then resume the same native conversation. Dormant and closed sessions save the new mode; manually paused sessions stay paused. Results are shown per bot and session; one offline bot or a bot removed during the update is reported as a per-bot failure without blocking the others. Pending updates are persisted and survive daemon restarts. The change applies to future input and keeps native conversation history. New sessions use the bot's defaults.
+
+> **Upgrade migration**: the former global/multi-bot batch entry at the top of the Bot Config page (which allowed choosing a one-off mode without changing the default for new sessions), together with the `{mode}` / `{mode,botIds}` request shapes, has been removed. Old Dashboard tabs or custom callers sending those requests now receive HTTP 400. To update existing sessions in bulk, first save the target mode on each Bot (or on the Agent that manages zero injection), then use the per-Bot / Agent entry above to apply it to existing sessions. That mode also becomes the default for new sessions of those Bots; the one-off mode that applied only to existing sessions is no longer supported.
 
 What happens:
 
@@ -859,6 +894,7 @@ A listener config contains:
 | `contentPolicy.includeMentionedOpenIds` | Match on who the message really @-mentions (`ou_xxx`, open_ids as seen by this app) |
 | `contentPolicy.matchMode` | `any` (default): any condition matches; `all`: every condition must match |
 | `contentPolicy.resolveDocumentTitles` | Default `false`. When keywords don't match, look up the **title** of Feishu doc links in the message with the bot's identity and match against that (the body isn't read) |
+| `precheck` | Optional local inbound precheck hook, writable only directly in `bots.json`; Dashboard/IPC cannot add, change, or clear it. See below |
 
 ```json
 {
@@ -880,6 +916,71 @@ Good to know:
 - **Each matched message starts its own session.**
 - **Up to about 30 seconds of delay**: Feishu pushes some messages in real time; messages from other bots and messages that don't @ the bot are picked up by a history poll every 30 seconds. So for third-party alert bots, the default `all_except_excluded` plus `"bot"` is the safest choice: the history API may not return an `open_id` for third-party bots, so exact `open_id` matching can miss them.
 - **Matching doc titles**: only HTTPS `docx` / `wiki` links. The app needs the published scopes `drive:drive.metadata:readonly` (read doc titles) and `wiki:node:read` (or `wiki:wiki:readonly`). Without permission, or if the bot can't see the doc, it falls back to the message text.
+
+### Local inbound precheck hook (optional)
+
+`precheck` lets a host-side external program run a quick decision before a matched listener message starts a new topic session. It is off by default and runs only when `enabled: true` and `command` is a non-empty array of strings. Replies in an existing session, direct @-mentions of the bot, cross-topic follow-ups, and durable-primary dispatch do not run the hook.
+
+**Security boundary**: the command runs with the daemon's privileges via direct `spawn` (`shell: false`), so only a trusted operator who can edit the local `bots.json` should configure it. Dashboard/IPC listener saves and preview requests reject any body containing a `precheck` field (`403 precheck_local_config_only`). Saving the listener form without that field preserves an existing `precheck`; a group switching from "inherit global settings" to custom also inherits the global rule's `precheck` once. Switching to "turn off listening" or deleting the custom rule still removes the whole rule under the existing semantics.
+
+`cwd` accepts only local `precheck.cwd`; when omitted, the child inherits the daemon process working directory. The Dashboard-editable listener `workingDir`, bot `defaultWorkingDir`, and `defaultOncall.workingDir` are all ignored for hooks, so a Dashboard writer cannot change where a relative script is executed. A leading `~` is expanded for the cwd and executable path. For relative executables or cwd-dependent files, set a trusted `precheck.cwd` explicitly or use an absolute (or `~/`-prefixed) executable path in `command`.
+
+| Field | Description |
+|-------|-------------|
+| `enabled` | Default `false`; run only when explicitly set to `true` |
+| `command` | Non-empty argv array; the first item is the executable. No shell is involved |
+| `cwd` | Optional local working directory |
+| `timeoutMs` | Per-run timeout; default `3000`, hard cap `5000`. Non-numeric, `0`, negative, or other invalid values use the default; positive values are floored and at least `1`ms |
+| `shadowOnly` | When `true`, log the decision and always continue to session start; never reply, skip, or invoke `releaseCommand` |
+| `releaseCommand` | Optional idempotent rollback argv. Best-effort when reply delivery fails, an `allow` is not admitted, or the precheck result is ambiguous. Default timeout `1500ms` |
+
+The program receives one line of UTF-8 JSON on stdin:
+
+```json
+{
+  "lark_app_id": "cli_example",
+  "chat_id": "oc_example_chat",
+  "root_message_id": "om_session_anchor",
+  "thread_root_id": "om_thread_root",
+  "message_id": "om_inbound_message",
+  "listener_name": "example-listener",
+  "title": "Card title",
+  "card_text": "Resolved card text",
+  "shadow_only": false
+}
+```
+
+`root_message_id` matches the topic anchor used by the ensuing session; `thread_root_id` is Lark's original thread root (equal to `message_id` outside a thread). The program writes one JSON line to stdout:
+
+- `{"action":"allow"}`: continue with the normal session flow.
+- `{"action":"reply_and_skip","reply_text":"…"}`: send a reply and skip starting a session. Optional `kind` and `reason` are recorded in logs. `"skip_reply": true` skips silently without sending a reply.
+- Unknown extra fields are ignored. Empty stdout, invalid JSON, an unknown action, missing `reply_text`, a non-zero exit, timeout, output overflow, or spawn failure all **fail open**: the reason is logged and the normal session flow continues. stdout is capped at 128 KiB and stderr at 16 KiB; the whole child process group is cleaned up after exit or timeout. Ambiguous outcomes that may have mutated state (timeout, non-zero exit, protocol error, etc.) also invoke `releaseCommand`, except for spawn failures. Shadow mode never invokes it.
+
+`releaseCommand` receives one JSON line with `lark_app_id`, `chat_id`, `root_message_id`, `thread_root_id`, `message_id`, `listener_name`, and `release_reason`. Reasons are `precheck_uncertain`, `reply_error`, `reply_uncertain`, `not_admitted`, and `handle_new_topic_failed`. Rollback failures are logged only and never block inbound dispatch. If the listener rule is disabled/replaced while the command is running, or the history-poll pass is aborted, the returned decision no longer sends a reply or starts a session; an `allow` that was not admitted still gets a best-effort `not_admitted` rollback.
+
+`reply_and_skip` follows the listener's `replyPolicy.mode`: `thread` replies in the original topic, `chat` replies to the message, and `none` sends nothing. Reply text is rendered as a Card 2.0 card and automatically falls back to plain text when the serialized Lark request exceeds 30KB. A deterministic reply UUID is derived from the bot and message so Lark can deduplicate retries.
+
+```json
+{
+  "groupMessageListenerOverrides": {
+    "oc_example_chat": {
+      "mode": "custom",
+      "listener": {
+        "enabled": true,
+        "prompt": "Analyze matched events and reply in the original thread.",
+        "replyPolicy": { "mode": "thread" },
+        "precheck": {
+          "enabled": true,
+          "command": ["/usr/local/bin/listener-precheck"],
+          "releaseCommand": ["/usr/local/bin/listener-precheck", "--release"],
+          "timeoutMs": 3000,
+          "shadowOnly": false
+        }
+      }
+    }
+  }
+}
+```
 
 ## Summary command
 

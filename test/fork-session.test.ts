@@ -92,20 +92,24 @@ const sharedForkMock = vi.hoisted(() => ({
   requestImpl: undefined as ((method: string, params: any) => any) | undefined,
   ctorThrow: undefined as Error | undefined,
 }));
-vi.mock('../src/core/shared-thread-opening.js', () => ({
-  SharedThreadClient: class {
-    constructor() {
-      if (sharedForkMock.ctorThrow) throw sharedForkMock.ctorThrow;
-    }
-    async initialize() {}
-    async request(method: string, params: any) {
-      if (sharedForkMock.requestImpl) return sharedForkMock.requestImpl(method, params);
-      return { thread: { id: params.threadId, turns: [{ id: 'settled-turn', status: 'completed' }] } };
-    }
-    close() {}
-  },
-  openSharedThread: vi.fn(),
-}));
+vi.mock('../src/core/shared-thread-opening.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/core/shared-thread-opening.js')>();
+  return {
+    ...actual,
+    openSharedThread: vi.fn(),
+    SharedThreadClient: class {
+      constructor() {
+        if (sharedForkMock.ctorThrow) throw sharedForkMock.ctorThrow;
+      }
+      async initialize() {}
+      async request(method: string, params: any) {
+        if (sharedForkMock.requestImpl) return sharedForkMock.requestImpl(method, params);
+        return { data: [{ id: 'settled-turn', status: 'completed' }] };
+      }
+      close() {}
+    },
+  };
+});
 
 import {
   forkSession,
@@ -185,7 +189,7 @@ describe('isForkCapableSession', () => {
   });
 
   it('accepts native fork-capable CLIs on a local terminal', () => {
-    for (const cliId of ['claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity'] as const) {
+    for (const cliId of ['claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity', 'qodercli', 'onlyloops'] as const) {
       const ds = makeSourceDs({ cliId });
       expect(isForkCapableSession(ds)).toBe(true);
     }
@@ -236,13 +240,40 @@ describe('isForkCapableSession', () => {
     expect(isForkCapableSession(makeSourceDs({ cliId: 'claude-code', sandbox: 'scratch' }))).toBe(true);
   });
 
+  it('refuses Qoder in the scratch COW sandbox (fork child overlay cannot see source transcript)', () => {
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'qodercli', sandbox: 'scratch' }))).toBe(false);
+    // The oncall policy sandbox bind-mounts the Qoder config/auth directory, so
+    // the source JSONL stays visible to the fork child.
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'qodercli', sandbox: true }))).toBe(true);
+    // A machine-wide BOTMUX_SANDBOX=scratch force applies to the fork child too.
+    vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+    try {
+      expect(isForkCapableSession(makeSourceDs({ cliId: 'qodercli', sandbox: false }))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('refuses OnlyLoops in the scratch COW sandbox (fork child overlay cannot see source session dir)', () => {
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'onlyloops', sandbox: 'scratch' }))).toBe(false);
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'onlyloops', sandbox: true }))).toBe(true);
+    vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+    try {
+      expect(isForkCapableSession(makeSourceDs({ cliId: 'onlyloops', sandbox: false }))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('refuses aiden because its adapter has no native fork contract', () => {
     const ds = makeSourceDs({ cliId: 'aiden' });
     expect(isForkCapableSession(ds)).toBe(false);
   });
 
-  it('refuses codex-app (app-server live session, no local rollout)', () => {
+  it('allows local Codex App but never forks an unconfirmed child', () => {
     const ds = makeSourceDs({ cliId: 'codex-app' });
+    expect(isForkCapableSession(ds)).toBe(true);
+    ds.session.pendingForkSession = true;
     expect(isForkCapableSession(ds)).toBe(false);
   });
 
@@ -346,7 +377,36 @@ describe('forkSession — frozen launch posture inheritance', () => {
     } as any);
   });
 
+  it('forks a OnlyLoops session through daemon forkSession with pendingForkSession and source native ID', async () => {
+    vi.mocked(getBot).mockReturnValue({
+      config: { cliId: 'onlyloops', larkAppId: 'cli_app_test' },
+      botName: 'OnlyLoopsBot',
+    } as any);
+    const src = makeSourceDs({
+      cliId: 'onlyloops',
+      cliSessionId: 'fl_parent_daemon_1',
+      sandbox: false,
+      reasoningEffort: 'high',
+    });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect(isForkCapableSession(src)).toBe(true);
+    const res = await callFork(src);
+    expect(res.ok).toBe(true);
+    const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
+    expect(child.cliId).toBe('onlyloops');
+    expect(child.cliSessionId).toBe('fl_parent_daemon_1');
+    expect(child.pendingForkSession).toBe(true);
+    expect(child.reasoningEffort).toBe('high');
+    expect(forkWorkerSpy).toHaveBeenCalledTimes(1);
+    const childDs = forkWorkerSpy.mock.calls[0]?.[0] as DaemonSession;
+    expect(childDs.session.pendingForkSession).toBe(true);
+    expect(src.session.cliSessionId).toBe('fl_parent_daemon_1');
+    expect(src.session.pendingForkSession).toBeFalsy();
+  });
+
   it('prepares a shared child without handing the source ID to terminal fork', async () => {
+    sharedForkMock.requestImpl = vi.fn().mockResolvedValue({ data: [{ id: 'settled-turn', status: 'completed' }] });
+
     const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
     registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
     expect(isForkCapableSession(src)).toBe(true);
@@ -361,6 +421,10 @@ describe('forkSession — frozen launch posture inheritance', () => {
     });
     expect(src.session.cliSessionId).toBe('cli-native-src-abc');
     expect(src.session.existingAppServerEndpoint).toBe('unix:///tmp/server.sock');
+    expect(sharedForkMock.requestImpl).toHaveBeenCalledExactlyOnceWith('thread/turns/list', {
+      threadId: src.session.cliSessionId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded',
+    });
+
   });
 
   it('launches the server-fork child with hasHistory=false because history lives on the server thread', async () => {
@@ -375,7 +439,7 @@ describe('forkSession — frozen launch posture inheritance', () => {
 
   it('returns a distinct server-busy code when the source last turn is inProgress', async () => {
     sharedForkMock.requestImpl = async () => ({
-      thread: { id: 'cli-native-src-abc', turns: [{ id: 'turn-live', status: 'inProgress' }] },
+      data: [{ id: 'turn-live', status: 'inProgress' }],
     });
     const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
     registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
@@ -387,6 +451,56 @@ describe('forkSession — frozen launch posture inheritance', () => {
     // The boundary read happens before the child row is minted.
     expect(vi.mocked(sessionStore.createSession).mock.calls.length).toBe(createdBefore);
     expect(forkWorkerSpy).not.toHaveBeenCalled();
+  });
+
+  it('uses the legacy source read when the App Server lacks the list method', async () => {
+    sharedForkMock.requestImpl = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('Method not found'), { code: -32601 }))
+      .mockResolvedValueOnce({ thread: { id: 'cli-native-src-abc', turns: [{ id: 'legacy-last', status: 'completed' }] } });
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect((await callFork(src)).ok).toBe(true);
+    const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
+    expect(child.sharedThreadOpening?.sourceLastTurnId).toBe('legacy-last');
+  });
+
+  it('falls back to the legacy read on Codex -32600 unknown-variant method rejection', async () => {
+    sharedForkMock.requestImpl = vi.fn()
+      .mockRejectedValueOnce(Object.assign(
+        new Error('thread/turns/list: Invalid request: unknown variant `thread/turns/list`'),
+        { code: -32600 },
+      ))
+      .mockResolvedValueOnce({ thread: { id: 'cli-native-src-abc', turns: [{ id: 'legacy-variant-last', status: 'completed' }] } });
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect((await callFork(src)).ok).toBe(true);
+    const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
+    expect(child.sharedThreadOpening?.sourceLastTurnId).toBe('legacy-variant-last');
+    expect(sharedForkMock.requestImpl).toHaveBeenNthCalledWith(2, 'thread/read', {
+      threadId: 'cli-native-src-abc', includeTurns: true,
+    });
+  });
+
+  it('does not treat an unrelated -32600 invalid-request error as a missing method', async () => {
+    sharedForkMock.requestImpl = vi.fn(async () => {
+      throw Object.assign(new Error('Invalid request: missing field `threadId`'), { code: -32600 });
+    });
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_unavailable' });
+    expect(sharedForkMock.requestImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not fall back to full history for an unknown list parameter enum', async () => {
+    sharedForkMock.requestImpl = vi.fn(async () => {
+      throw Object.assign(new Error(
+        'thread/turns/list: Invalid request: unknown variant `definitelyUnknown`, expected one of `notLoaded`, `summary`, `full`',
+      ), { code: -32600 });
+    });
+    const src = makeSourceDs({ cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/server.sock' });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    await expect(callFork(src)).resolves.toEqual({ ok: false, error: 'fork_source_unavailable' });
+    expect(sharedForkMock.requestImpl).toHaveBeenCalledTimes(1);
   });
 
   it('returns fork_source_unavailable without minting when the shared source read throws', async () => {
@@ -733,8 +847,8 @@ describe('forkSession — refusals', () => {
     expect(forkWorkerSpy).not.toHaveBeenCalled();
   });
 
-  it('fork_unsupported_backend for a codex-app source', async () => {
-    const src = makeSourceDs({ cliId: 'codex-app' });
+  it('fork_unsupported_backend for an externally adopted codex-app source', async () => {
+    const src = makeSourceDs({ cliId: 'codex-app', projectImportSource: 'adopt' });
     registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
     const r = await callFork(src);
     expect(r.ok).toBe(false);
@@ -1263,9 +1377,35 @@ describe('sessionAgentConfig — cliConfigDir (Claude config profile) is frozen 
   });
 
   it('drops the profile for a CLI that does not support it', () => {
-    const ds = makeSourceDs({ cliId: 'codex', agentFrozen: false, cliConfigDir: undefined });
-    const cfg = sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '~/.claude-api' });
+    const ds = makeSourceDs({ cliId: 'traex', agentFrozen: false, cliConfigDir: undefined });
+    const cfg = sessionAgentConfig(ds, { cliId: 'traex', cliConfigDir: '~/.claude-api' });
     expect(cfg.cliConfigDir).toBeUndefined();
+  });
+
+  it('freezes the Codex home on first fork and preserves it after bot edits', () => {
+    const ds = makeSourceDs({ cliId: 'codex', agentFrozen: false, cliConfigDir: undefined });
+    expect(sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '~/.codex-a' }).cliConfigDir).toBe('~/.codex-a');
+    expect(sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '~/.codex-b' }).cliConfigDir).toBe('~/.codex-a');
+  });
+
+  it('uses the profile home frozen at creation when bot config changes before first fork', () => {
+    const ds = makeSourceDs({ cliId: 'codex', agentFrozen: false, cliConfigDir: undefined,
+      codexProfile: 'selected', codexProfileHome: '/old-home' });
+    const cfg = sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '/new-home' });
+    expect(cfg.cliConfigDir).toBe('/old-home');
+    expect(cfg.codexProfileHome).toBe('/old-home');
+  });
+
+  it.each([false, true])('preserves an existing instance home during first launch (profile=%s)', withProfile => {
+    const binding = { version: 1 as const, source: 'legacy' as const, instanceId: null,
+      cliId: 'codex' as const, codexHome: '/old-home', authMode: 'global' as const };
+    const ds = makeSourceDs({ cliId: 'codex', agentFrozen: false, cliInstanceBinding: binding,
+      ...(withProfile ? { codexProfile: 'selected', codexProfileHome: '/old-home' } : {}) });
+    const cfg = sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '/new-home' });
+    expect(cfg.cliConfigDir).toBeUndefined();
+    expect(ds.session.cliInstanceBinding).toEqual(binding);
+    expect(cfg.codexProfileHome).toBe(withProfile ? '/old-home' : undefined);
+    expect(sessionAgentConfig(ds, { cliId: 'codex', cliConfigDir: '/another-home' }).cliConfigDir).toBeUndefined();
   });
 
   it('does not hand the bot profile to a per-session /cli selection', () => {

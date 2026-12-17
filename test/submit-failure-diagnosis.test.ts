@@ -6,6 +6,7 @@ import {
   diagnoseBackendSubmitFailure,
   SUBMIT_FAILURE_ACTIVE_WINDOW_MS,
   shouldWaitThroughBusyTurn,
+  programStatusRulesOutPtyActivity,
 } from '../src/services/submit-failure-diagnosis.js';
 import { messages as enMessages } from '../src/i18n/en.js';
 import { messages as zhMessages } from '../src/i18n/zh.js';
@@ -404,6 +405,20 @@ describe('claudeComposerHoldsInput', () => {
       expect(diagnoseSubmitFailure({ screenText: screen, cliId: 'claude-code', nowMs: NOW }).reason).toBe('draft_parked');
     });
 
+    it('recognizes a parked draft whose only visible envelope tag is botmux_response_style', () => {
+      // PR #4850 added <botmux_response_style>; a long rule can scroll the user
+      // body out of the composer, leaving only the new tag visible.
+      const screen = [
+        '─── ↑ 18 more ───────────────────────────────────────────',
+        '  <botmux_response_style>Lead with the result. Number only multi-step work.</botmux_response_style>\\',
+        RULE,
+        '  ⏵⏵ bypass permissions on · 1 shell',
+      ].join('\n');
+      const diag = diagnoseSubmitFailure({ screenText: screen, cliId: 'claude-code', nowMs: NOW });
+      expect(diag.reason).toBe('draft_parked');
+      expect(diag.matched).toBe('draft_parked:claude_composer');
+    });
+
     it('matches by the user_message body when the envelope is shared', () => {
       const wrap = (body: string) => `<botmux_formatting>fmt</botmux_formatting>\n<user_message>\n${body}\n</user_message>\n<sender id="ou_1" />\n<mentions>\n  @bot\n</mentions>`;
       const bodyA = Array.from({ length: 20 }, (_, i) => `alpha row ${i} of the first draft`).join('\n');
@@ -597,5 +612,38 @@ describe('shouldWaitThroughBusyTurn', () => {
     });
     expect(bareDiag.reason).toBe('draft_parked');
     expect(bareDiag.matched).toBe('draft_parked:claude_composer_input');
+  });
+});
+
+describe('programStatusRulesOutPtyActivity', () => {
+  const write = 1_000_000;
+  const base = {
+    provesSubmitStart: true,
+    reportedThisSpawn: true,
+    heldBusyNow: false,
+    lastBusyAtMs: write - 60_000,
+    sinceMs: write,
+  };
+
+  it('rules out repaint activity when no busy report followed the write (2026-12-14 swallowed paste)', () => {
+    expect(programStatusRulesOutPtyActivity(base)).toBe(true);
+    // The diagnosis then has no activity to report: the input is unconfirmed, not "still running".
+    expect(diagnoseSubmitFailure({
+      lastActivityAtMs: programStatusRulesOutPtyActivity(base) ? 0 : write + 30_000,
+      nowMs: write + 35_000,
+    }).reason).toBe('unknown');
+  });
+
+  it('keeps activity evidence once the CLI reported busy after the write', () => {
+    expect(programStatusRulesOutPtyActivity({ ...base, lastBusyAtMs: write + 200 })).toBe(false);
+  });
+
+  it('keeps activity evidence while a busy report from before the write is still held (type-ahead)', () => {
+    expect(programStatusRulesOutPtyActivity({ ...base, heldBusyNow: true })).toBe(false);
+  });
+
+  it('changes nothing for CLIs without the capability or before any report this spawn', () => {
+    expect(programStatusRulesOutPtyActivity({ ...base, provesSubmitStart: false })).toBe(false);
+    expect(programStatusRulesOutPtyActivity({ ...base, reportedThisSpawn: false, lastBusyAtMs: 0 })).toBe(false);
   });
 });

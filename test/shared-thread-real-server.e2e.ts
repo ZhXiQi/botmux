@@ -4,13 +4,67 @@ import { mkdtempSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { once } from 'node:events';
-import { SharedThreadClient, openSharedThread } from '../src/core/shared-thread-opening.js';
+import { SharedThreadClient, openSharedThread, isUnsupportedAppServerMethodError } from '../src/core/shared-thread-opening.js';
 import type { Session } from '../src/types.js';
 import { spawnLoadedSourceWorker } from './helpers/source-worker-boot.js';
 import { MockLlmServer } from './helpers/mock-llm-server/index.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const codexBin = process.env.BOTMUX_TEST_REAL_CODEX_BIN;
+
+it.skipIf(!codexBin)('preserves independent topic defaults on one real server across clients and retries', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'botmux-shared-defaults-'));
+  const socket = join(home, 'server.sock');
+  writeFileSync(join(home, 'config.toml'), 'model = "gpt-5.4"\nmodel_reasoning_effort = "low"\n');
+  const server = spawn(codexBin!, ['app-server', '-c', 'features.plugins=false', '--listen', `unix://${socket}`], {
+    cwd: home, env: { ...process.env, CODEX_HOME: home }, stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let stderr = '';
+  server.stderr!.on('data', data => { stderr += String(data); });
+  const clients: SharedThreadClient[] = [];
+  try {
+    const deadline = Date.now() + 10000;
+    while (!existsSync(socket) && Date.now() < deadline && server.exitCode === null) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    expect(existsSync(socket), stderr).toBe(true);
+    clients.push(new SharedThreadClient(`unix://${socket}`), new SharedThreadClient(`unix://${socket}`));
+    await Promise.all(clients.map(client => client.initialize()));
+    const before = await clients[0]!.request('config/read', { includeLayers: false });
+    for (const [index, model, reasoningEffort] of [[0, 'gpt-5.4', 'medium'], [1, 'gpt-5.3-codex', 'high']] as const) {
+      let session = { status: 'active', cliId: 'codex', model, reasoningEffort, sharedThreadOpening: {
+        endpoint: `unix://${socket}`, cwd: home, title: `Topic ${index + 1}`,
+      } } as Session;
+      const mutate = <T>(change: (row: Session) => T): T => {
+        const copy = structuredClone(session);
+        const result = change(copy);
+        session = copy;
+        return result;
+      };
+      const id = await openSharedThread(mutate, clients[index]!);
+      const resumed = await clients[1 - index]!.request('thread/resume', { threadId: id, excludeTurns: true });
+      expect(resumed.model).toBe(model);
+      expect(resumed.reasoningEffort).toBe(reasoningEffort);
+      session.model = 'different-session-default';
+      session.reasoningEffort = 'low';
+      expect(await openSharedThread(mutate, clients[index]!)).toBe(id);
+      const retried = await clients[index]!.request('thread/resume', { threadId: id, excludeTurns: true });
+      expect(retried.model).toBe(model);
+      expect(retried.reasoningEffort).toBe(reasoningEffort);
+    }
+    const after = await clients[0]!.request('config/read', { includeLayers: false });
+    expect(after.config.model).toBe(before.config.model);
+    expect(after.config.model_reasoning_effort).toBe(before.config.model_reasoning_effort);
+  } finally {
+    clients.forEach(client => client.close());
+    if (server.exitCode === null) {
+      const exited = once(server, 'close');
+      server.kill();
+      await exited;
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 30000);
 
 it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and exposes its completed turn to another client', async () => {
   const home = mkdtempSync(join(tmpdir(), 'botmux-shared-worker-'));
@@ -86,7 +140,17 @@ it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and e
     const read = await client.request('thread/read', { threadId, includeTurns: true });
     expect(read.thread.id).toBe(threadId);
     expect(JSON.stringify(read.thread.turns)).toContain('ACK-e2e-shared-worker');
-    const boundary = read.thread.turns.at(-1).id;
+    const latest = await client.request('thread/turns/list', {
+      threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded',
+    });
+    expect(latest.data).toEqual([expect.objectContaining({ id: read.thread.turns.at(-1).id, status: 'completed' })]);
+    const invalidEnum = await client.request('thread/turns/list', {
+      threadId, limit: 1, sortDirection: 'desc', itemsView: 'definitelyUnknown',
+    }).then(() => undefined, (error: unknown) => error);
+    expect(invalidEnum).toMatchObject({ code: -32600 });
+    expect(String((invalidEnum as Error).message)).toContain('unknown variant `definitelyUnknown`');
+    expect(isUnsupportedAppServerMethodError(invalidEnum, 'thread/turns/list')).toBe(false);
+    const boundary = latest.data[0].id;
     await client.request('turn/start', { threadId,
       input: [{ type: 'text', text: 'Reply with ACK-after-fork-boundary' }] });
     const sourceDeadline = Date.now() + 30000;

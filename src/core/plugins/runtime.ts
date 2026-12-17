@@ -10,6 +10,11 @@ import {
   resolvePluginPath,
 } from './paths.js';
 import type { BotmuxPluginManifest, InstalledPluginRecord, PluginRuntime } from './types.js';
+import { externalEnvInheritance, type ExternalEnvInheritance } from '../external-member-env.js';
+import {
+  NATIVE_GATEWAY_PROTOCOL_VERSION,
+} from '../native-gateway-contract.js';
+import { resolveNativeGatewayCoreLaunch } from './native-gateway-launch.js';
 
 export interface PluginApplyContext {
   runtime: PluginRuntime;
@@ -30,6 +35,7 @@ export interface PluginServiceDefinition {
     cwd?: string;
     args?: string[];
     env?: Record<string, string>;
+    envInheritance?: ExternalEnvInheritance;
     autorestart?: boolean;
     killTimeoutMs?: number;
     watchDelayMs?: number;
@@ -154,6 +160,7 @@ export async function loadPluginServiceDefinition(record: InstalledPluginRecord)
   const service = definition as PluginServiceDefinition;
   if (!service.pm2 || typeof service.pm2 !== 'object') throw new Error(`plugin_service_pm2_missing:${record.id}`);
   if (typeof service.pm2.script !== 'string' || !service.pm2.script.trim()) throw new Error(`plugin_service_pm2_script_missing:${record.id}`);
+  externalEnvInheritance(service.pm2.envInheritance);
   if (service.mode && service.mode !== record.manifest.service.mode) throw new Error(`plugin_service_mode_mismatch:${record.id}`);
   return service;
 }
@@ -171,13 +178,20 @@ function baseContext(record: InstalledPluginRecord, runtime: PluginRuntime): Plu
 
 function baseApi(record: InstalledPluginRecord, runtime: PluginRuntime): Record<string, unknown> {
   const pluginDir = pluginRuntimeDir(record.id);
-  return {
+  const api: Record<string, unknown> = {
     runtime,
     logger: console,
     resolve: (path: string) => resolvePluginPath(pluginDir, path),
     config: createConfigApi(record.id),
     settingsPath: pluginSettingsPath(record.id),
   };
+  if (record.manifest.service?.nativeGateway === 1) {
+    api.nativeGateway = {
+      protocolVersion: NATIVE_GATEWAY_PROTOCOL_VERSION,
+      coreLaunch: resolveNativeGatewayCoreLaunch(),
+    };
+  }
+  return api;
 }
 
 export async function collectPluginCliCommands(pluginIds?: readonly string[]): Promise<RegisteredPluginCommand[]> {

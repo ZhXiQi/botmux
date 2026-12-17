@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { askKeyFor } from './ask-persist-store.js';
 import {
+  hasAskCardShell,
   nativeGatewayExecutionEndedResult,
   isAskResult,
   type AskResult,
@@ -12,8 +13,35 @@ import {
   type PendingAsk,
 } from './ask-types.js';
 
+/** Receipt schema versions this build reads.
+ * - 1: baseline receipt.
+ * - 2: input carries `questions[].diff` (`ask buttons --diff`). The sweep and
+ *   reconnect paths re-register `input`, so a receipt containing a patch must be
+ *   stamped 2: an older build only accepts `version === 1` and skips/throws on a
+ *   2 receipt instead of re-registering it as a patch-less approval card.
+ * - 3: input carries any `AskCardShell` field (title / template / bodyMarkdown /
+ *   layout / timeoutDefaultKey), with or without a diff. A build that reads only
+ *   1 and 2 would re-register it without the caller's body and lose the timeout
+ *   default, so it must skip the receipt instead. */
+export type ExplicitAskReceiptVersion = 1 | 2 | 3;
+export const EXPLICIT_RECEIPT_VERSION = 1;
+export const EXPLICIT_RECEIPT_VERSION_WITH_DIFF = 2;
+export const EXPLICIT_RECEIPT_VERSION_WITH_SHELL = 3;
+const READABLE_EXPLICIT_RECEIPT_VERSIONS: ReadonlySet<unknown> = new Set<ExplicitAskReceiptVersion>([1, 2, 3]);
+
+export function isReadableExplicitReceiptVersion(version: unknown): version is ExplicitAskReceiptVersion {
+  return READABLE_EXPLICIT_RECEIPT_VERSIONS.has(version);
+}
+
+export function explicitReceiptVersionForInput(input: CreateAskInput): ExplicitAskReceiptVersion {
+  if (hasAskCardShell(input)) return EXPLICIT_RECEIPT_VERSION_WITH_SHELL;
+  return input.questions?.some(q => q.diff !== undefined)
+    ? EXPLICIT_RECEIPT_VERSION_WITH_DIFF
+    : EXPLICIT_RECEIPT_VERSION;
+}
+
 export interface ExplicitAskReceipt {
-  version: 1;
+  version: ExplicitAskReceiptVersion;
   input: CreateAskInput & { requestId: string };
   result?: AskResult;
   settledAt?: number;
@@ -24,6 +52,22 @@ export interface ExplicitAskReceipt {
   retirement?: { operationId: string; reason: string; requestedAt: number };
   card?: { askId: string; nonce?: string; cardMessageId?: string; cardDeliveredAt?: number };
 }
+
+export interface ExplicitAskPendingRegistration {
+  status: 'pending';
+  requestId: string;
+  askId: string;
+  cardMessageId: string;
+}
+
+export interface ExplicitAskSettledRegistration {
+  status: 'settled';
+  requestId: string;
+  askId?: string;
+  result: AskResult;
+}
+
+export type ExplicitAskRegistration = ExplicitAskPendingRegistration | ExplicitAskSettledRegistration;
 
 export interface ExplicitAskControl {
   larkAppId: string;
@@ -66,6 +110,17 @@ function explicitReceiptKey(input: Pick<CreateAskInput, 'larkAppId' | 'sessionId
   return createHash('sha256').update(askKeyFor(input.larkAppId, input.sessionId, 'host_explicit', input.requestId!)).digest('hex');
 }
 
+/** Exact host receipt lookup for policy consumers. Uses the same scoped key as
+ * registration, never a caller-selected path or scan of unrelated approvals. */
+export function readExplicitAskReceipt(dir: string, identity: Pick<CreateAskInput, 'larkAppId' | 'sessionId' | 'requestId'>): ExplicitAskReceipt | undefined {
+  let value: ExplicitAskReceipt;
+  try { value = JSON.parse(readFileSync(join(dir, `${explicitReceiptKey(identity)}.json`), 'utf8')) as ExplicitAskReceipt; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+  if (!isReadableExplicitReceiptVersion(value.version) || !value.input || value.input.larkAppId !== identity.larkAppId
+    || value.input.sessionId !== identity.sessionId || value.input.requestId !== identity.requestId) throw new Error('Invalid explicit Ask receipt identity');
+  return value;
+}
+
 /** Display recovery only: a receipt owns the outcome after the broker handoff
  * was released. It never grants answer authority or creates another Ask. */
 export function readExplicitAskCardResult(dir: string, ask: PendingAsk, messageId?: string): AskResult | undefined {
@@ -93,7 +148,7 @@ export function readExplicitAskCardResult(dir: string, ask: PendingAsk, messageI
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') readError ??= error;
       continue;
     }
-    if (receipt.version !== 1 || receipt.result === undefined || receipt.card?.askId !== ask.askId || !receipt.input
+    if (!isReadableExplicitReceiptVersion(receipt.version) || receipt.result === undefined || receipt.card?.askId !== ask.askId || !receipt.input
       || receipt.input.originKind !== 'host_explicit' || receipt.input.nativeGatewayOrigin || receipt.input.deliveryTarget
       || typeof receipt.input.requestId !== 'string' || file !== `${explicitReceiptKey(receipt.input)}.json`
       || receipt.input.larkAppId !== ask.larkAppId || receipt.input.sessionId !== ask.sessionId
@@ -176,6 +231,10 @@ export function createExplicitAskContinuation(deps: {
     result?: AskResult;
   } | undefined;
   now?: () => number;
+  /** Card-ack polling for registerPending. Defaults to real timers. */
+  sleep?: (ms: number) => Promise<void>;
+  cardAckPollMs?: number;
+  cardAckDeadlineMs?: number;
 }) {
   const now = deps.now ?? Date.now;
   const running = new Map<string, Promise<AskResult>>();
@@ -304,7 +363,7 @@ export function createExplicitAskContinuation(deps: {
       write(key, { ...original, result, settledAt: now() });
       return Promise.resolve(result);
     }
-    if (!original) write(key, { version: 1, input, ...(origin ? { origin } : {}) });
+    if (!original) write(key, { version: explicitReceiptVersionForInput(input), input, ...(origin ? { origin } : {}) });
     const frozenInput = original?.input ?? input;
     const registerInput = original
       ? (presentation?.cardRootMessageId ? { ...frozenInput, cardRootMessageId: presentation.cardRootMessageId } : frozenInput)
@@ -317,6 +376,79 @@ export function createExplicitAskContinuation(deps: {
     }).finally(() => running.delete(key));
     running.set(key, promise);
     return promise;
+  }
+  /** Register without waiting for the answer. Starts the same durable
+   *  registration as wait(), then returns only once the broker snapshot
+   *  confirms the card was delivered. The detached wait keeps running:
+   *  when the human answers, times out, or the card is invalidated, the
+   *  receipt is written and the 5s sweep dispatches the recovery turn.
+   *  A snapshot that already carries a terminal result reports settled
+   *  instead of pending. Throws when registration fails or no delivery
+   *  acknowledgement arrives within the deadline: the caller must not
+   *  treat the ask as live. */
+  async function registerPending(
+    input: CreateAskInput & { requestId: string },
+    origin?: ExplicitAskReceipt['origin'],
+    presentation?: Pick<CreateAskInput, 'cardRootMessageId' | 'mentionedOpenId'>,
+  ): Promise<ExplicitAskRegistration> {
+    if (!deps.snapshot) {
+      throw new Error('explicit Ask card delivery acknowledgement unavailable: no snapshot reader');
+    }
+    const snapshot = deps.snapshot;
+    const sleep = deps.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    const pollMs = deps.cardAckPollMs ?? 100;
+    const deadline = now() + (deps.cardAckDeadlineMs ?? 30_000);
+    let settledResult: AskResult | undefined;
+    let settledError: unknown;
+    let settled = false;
+    const waiting = wait(input, origin, presentation);
+    void waiting.then(
+      result => { settledResult = result; settled = true; },
+      error => { settledError = error; settled = true; },
+    );
+    for (;;) {
+      const snap = snapshot(input);
+      if (snap?.result) {
+        return { status: 'settled', requestId: input.requestId, askId: snap.askId, result: snap.result };
+      }
+      if (snap?.cardMessageId) {
+        return { status: 'pending', requestId: input.requestId, askId: snap.askId, cardMessageId: snap.cardMessageId };
+      }
+      if (settled) {
+        if (settledError !== undefined) throw settledError;
+        if (settledResult !== undefined) {
+          return { status: 'settled', requestId: input.requestId,
+            ...(snap ? { askId: snap.askId } : {}), result: settledResult };
+        }
+      }
+      if (now() >= deadline) {
+        // The caller has already been told the registration failed (the
+        // daemon returns 502 and the CLI exits 3). The card dispatch may
+        // still be in flight, so tear the registration down. Only mark the
+        // receipt consumed once invalidation is confirmed: if the broker
+        // settlement/persist throws, the ask may still be live and a late
+        // answer must remain recoverable by the sweep (fail open toward
+        // delivery) rather than being silently swallowed by an acknowledged
+        // marker. The detached wait re-reads this receipt when it settles
+        // and preserves the marker.
+        let invalidated = false;
+        try {
+          deps.invalidate?.(input, 'explicit Ask card acknowledgement timed out');
+          invalidated = true;
+        } catch (error) {
+          deps.onError(error);
+        }
+        if (invalidated) {
+          const deadlineKey = keyFor(input);
+          const deadlineReceipt = read(deadlineKey);
+          if (deadlineReceipt && !deadlineReceipt.acknowledged) {
+            write(deadlineKey, { ...deadlineReceipt, acknowledged: true });
+          }
+        }
+        throw new Error('explicit Ask card delivery acknowledgement timed out');
+      }
+      await sleep(pollMs);
+    }
   }
   function acknowledge(input: CreateAskInput & { requestId: string }, canAcknowledge?: (receipt: ExplicitAskReceipt) => boolean): AskResult | undefined {
     const key = keyFor(input);
@@ -339,7 +471,7 @@ export function createExplicitAskContinuation(deps: {
         try {
           const key = file.slice(0, -5);
           const receipt = read(key)!;
-          if (receipt.version !== 1 || receipt.input.larkAppId !== deps.appId
+          if (!isReadableExplicitReceiptVersion(receipt.version) || receipt.input.larkAppId !== deps.appId
             || keyFor(receipt.input) !== key) continue;
           // A durable result makes the broker handoff redundant; this also
           // finishes a release interrupted after the receipt write.
@@ -425,7 +557,7 @@ export function createExplicitAskContinuation(deps: {
     const { nativeGatewayOrigin: _claimedOrigin, ...claimed } = input;
     return sameExplicitInvocation(recorded, claimed) ? receipt.result : undefined;
   }
-  return { wait, acknowledge, sweep, describe, inspect, retire, recordedResult };
+  return { wait, registerPending, acknowledge, sweep, describe, inspect, retire, recordedResult };
 }
 
 /** Whether the live session still owns an explicit Ask's routing binding. The
@@ -469,18 +601,27 @@ export function explicitAskOriginIsLive(receipt: ExplicitAskReceipt, session: {
     && !session.terminal;
 }
 
+/** Appended to the recovery instruction when the Ask timed out and the broker applied the
+ *  caller's `--timeout-default` key. Without it the model would read the timeout as "no". */
+export const EXPLICIT_ASK_DEFAULT_APPLIED_NOTE = ' result.defaultApplied is true: nobody answered before the deadline, so the default option the caller preset with --timeout-default (result.answers[0][0]) was applied. It was applied on timeout, not chosen by the person; you may continue with that option as the caller planned, and say so when you report the decision.';
+
 /** Shared production builder: group-only chat permission must never leak into
  * private sessions. Recovery is a quiet append, never a new task or a steer. */
 export function explicitAskRecoveryRequest(receipt: ExplicitAskReceipt, key: string, chatType?: 'group' | 'p2p'): TriggerRequest {
   if (receipt.input.deliveryTarget || receipt.input.chatId.startsWith('doc:')) {
     throw new Error('Document ask automatic recovery requires a bound document turn; reconnect to the original ask');
   }
+  // Retain revision identity without copying a potentially large patch into
+  // the next model turn. The original receipt remains intact for replay.
+  const questions = receipt.input.questions.map(({ diff, ...question }) => diff === undefined
+    ? question : { ...question, diffSha256: createHash('sha256').update(diff).digest('hex') });
   return {
     source: { type: 'ui', connectorId: 'ask-continuation', requestId: key },
     target: { kind: 'turn', sessionId: receipt.input.sessionId },
     envelope: { format: 'json', sourceName: 'Ask result recovery', trusted: false,
-      payload: { requestId: receipt.input.requestId, questions: receipt.input.questions, result: receipt.result } },
-    instruction: 'Recover the result of this existing Ask in the original task and session. Read current task state and verify the question, scope and solution revision before consuming this decision. Do not ask it again, create a new task, or replay completed development, tests or deployment. A timeout or invalidation is not approval. Record the existing decision and continue only already-authorized pending work; if scope no longer matches, retain the evidence and report the conflict.',
+      payload: { requestId: receipt.input.requestId, questions, result: receipt.result } },
+    instruction: 'Recover the result of this existing Ask in the original task and session. Read current task state and verify the question, scope and solution revision before consuming this decision. Do not ask it again, create a new task, or replay completed development, tests or deployment. A timeout or invalidation is not human approval. Record the existing decision and continue only already-authorized pending work; if scope no longer matches, retain the evidence and report the conflict.'
+      + (receipt.result?.kind === 'timedOut' && receipt.result.defaultApplied === true ? EXPLICIT_ASK_DEFAULT_APPLIED_NOTE : ''),
     options: { asyncReturnSessionId: true, turnIdempotencyKey: key,
       allowChatMessages: chatType === 'group', suppressFinalOutput: true },
   };

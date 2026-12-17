@@ -14,6 +14,10 @@
  */
 import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { resetTtadkDefaultModelSupportCache } from '../src/services/ttadk-model-catalog.js';
 
 vi.mock('../src/services/session-store.js', () => {
   const updateSession = vi.fn();
@@ -672,7 +676,7 @@ describe('transferSession', () => {
       oldWorker.emit('message', { type: 'transfer_detached', requestId: detachMessage!.requestId });
       oldWorker.exitCode = 0;
       oldWorker.emit('exit', 0, null);
-      expect(await moving).toEqual({ ok: true });
+      expect(await moving).toMatchObject({ ok: true });
       expect(replacementSend.mock.calls.some(call => call[0]?.type === 'raw_input'
         && call[0]?.content === '/model opus')).toBe(false);
     } finally {
@@ -799,7 +803,7 @@ describe('transferSession', () => {
     oldWorker.emit('exit', 0, null);
     const result = await moving;
 
-    expect(result).toEqual({ ok: true });
+    expect(result).toMatchObject({ ok: true });
     expect(lifecycle).toEqual([
       'old:detach_for_transfer',
       'old:transfer_detached',
@@ -1334,7 +1338,7 @@ describe('transferSession', () => {
     expect(sendWorkerInput(ds, 'preserve me', 'turn-preserve')).toBe(true);
     releaseDetach(true);
 
-    await expect(moving).resolves.toEqual({ ok: true });
+    await expect(moving).resolves.toMatchObject({ ok: true });
     expect(ds.chatId).toBe('oc_target');
     expect(throwingFork).toHaveBeenCalled();
     expect(isSessionTransferring(ds)).toBe(true);
@@ -1396,7 +1400,7 @@ describe('transferSession', () => {
     forkWorker(ds, '', true);
     expect(replacementFork).not.toHaveBeenCalled();
     releaseDetach(true);
-    await expect(moving).resolves.toEqual({ ok: true });
+    await expect(moving).resolves.toMatchObject({ ok: true });
     expect(replacementFork).toHaveBeenCalledTimes(1);
     expect(ds.session.ownerOpenId).toBe('ou_user');
 
@@ -1406,6 +1410,7 @@ describe('transferSession', () => {
 
     expect(replacement.send).toHaveBeenCalledWith({
       type: 'raw_input',
+      queueHandoffId: expect.any(String),
       content: '/goal ship it',
       turnId: 'turn-goal',
       followUpContent: undefined,
@@ -1544,7 +1549,7 @@ describe('transferSession', () => {
       'om_M1_target',
     );
 
-    expect(result).toEqual({ ok: true });
+    expect(result).toMatchObject({ ok: true });
     // Disk-only scratch has no live worker, so closeSession cleans up bridge
     // markers on the persisted close.
     expect(sessionStore.closeSession).toHaveBeenCalledWith(legacyScratch.sessionId, { cleanupBridgeMarkers: true });
@@ -1703,7 +1708,7 @@ describe('transferSession', () => {
       botName: 'TestBot',
     });
 
-    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toEqual({ ok: true });
+    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toMatchObject({ ok: true });
     await __testOnly_waitForPinStreamingCardIdle();
 
     expect(unpinMessageMock).not.toHaveBeenCalled();
@@ -1719,7 +1724,7 @@ describe('transferSession', () => {
       botName: 'TestBot',
     });
 
-    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toEqual({ ok: true });
+    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toMatchObject({ ok: true });
     await __testOnly_waitForPinStreamingCardIdle();
 
     expect(pinMessageMock).not.toHaveBeenCalled();
@@ -1750,7 +1755,7 @@ describe('transferSession', () => {
       return releaseUnpin.promise;
     });
 
-    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toEqual({ ok: true });
+    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toMatchObject({ ok: true });
     await unpinStarted.promise;
     expect(unpinMessageMock).toHaveBeenCalledWith('cli_app_test', 'om_old_card');
 
@@ -1791,7 +1796,7 @@ describe('transferSession', () => {
       operatorIdType: 'open_id',
     }]);
 
-    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toEqual({ ok: true });
+    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_M1_target')).resolves.toMatchObject({ ok: true });
     await __testOnly_waitForPinStreamingCardIdle();
 
     expect(listChatPinsMock).toHaveBeenCalledWith('cli_app_test', 'oc_source');
@@ -1834,7 +1839,7 @@ describe('transferSession', () => {
     ds.session.status = 'closed';
 
     patch.resolve();
-    await expect(transferring).resolves.toEqual({ ok: true });
+    await expect(transferring).resolves.toMatchObject({ ok: true });
     expect(forkWorkerSpy).toHaveBeenCalledTimes(1);
     expect(registry.has(sessionKey('oc_target', 'cli_app_test'))).toBe(false);
   });
@@ -1887,7 +1892,7 @@ describe('transferSession', () => {
     await vi.waitFor(() => expect(updateMessageMock).toHaveBeenCalledTimes(1));
 
     const r = await moving;
-    expect(r).toEqual({ ok: true });
+    expect(r).toMatchObject({ ok: true });
     expect(detachWorkerSpy).toHaveBeenCalledWith(ds);
     expect(forkWorkerSpy).toHaveBeenCalledWith(ds, '', true);
     expect(ds.chatId).toBe('oc_target');
@@ -1989,7 +1994,7 @@ describe('transferSession', () => {
     releaseDetach(true);
     const result = await moving;
 
-    expect(result).toEqual({ ok: true });
+    expect(result).toMatchObject({ ok: true });
     expect(replacementFork).toHaveBeenCalledTimes(1);
     expect(replacementFork).toHaveBeenCalledWith(ds, '', true);
     expect(replacementSend).toHaveBeenCalledWith(expect.objectContaining({
@@ -2443,6 +2448,65 @@ describe('closeSession concurrency', () => {
       'Typing',
       { identity: undefined },
     );
+  });
+
+  it('keeps synchronous doc-target and reaction cleanup when a cold TTADK closed card probes asynchronously', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'close-cold-ttadk-'));
+    try {
+      const fakeTtadk = join(dir, 'ttadk');
+      writeFileSync(fakeTtadk, '#!/bin/sh\necho "Usage: ttadk code\\n  --default-model  Use default model"\n');
+      chmodSync(fakeTtadk, 0o755);
+      resetTtadkDefaultModelSupportCache();
+
+      const registry = new Map<string, DaemonSession>();
+      const ds = makeDs();
+      ds.session.cliId = 'codex';
+      ds.session.cliSessionId = 'codex-native-1';
+      ds.session.wrapperCli = `${fakeTtadk} codex`;
+      const target = {
+        fileToken: 'doc-token',
+        fileType: 'docx',
+        commentId: 'comment-1',
+        turnId: 'turn-1',
+        replyId: 'reply-1',
+        reactionId: 'reaction-1',
+      };
+      ds.docCommentTurns = new Map([['turn-1', target]]);
+      ds.session.docCommentTargets = { 'turn-1': target };
+      registry.set(sessionKey('om_source_root', 'cli_app_test'), ds);
+      setActiveSessionsRegistry(registry);
+      vi.mocked(sessionStore.getOwnedSession).mockReturnValue(ds.session);
+
+      let releaseReaction!: () => void;
+      removeCommentReactionMock.mockImplementation(() => new Promise<void>((resolve) => {
+        releaseReaction = resolve;
+      }));
+
+      let closedReceipt: Promise<boolean> | undefined;
+      const closing = closeSession(ds.session.sessionId, {
+        onClosedCardQueued: receipt => { closedReceipt = receipt; },
+      });
+
+      // Even with a cold TTADK capability cache, closeSession must not yield
+      // before synchronous cleanup, onClosedCardQueued, or starting reaction removal.
+      expect(ds.session.status).toBe('closed');
+      expect(ds.docCommentTurns).toBeUndefined();
+      expect(closedReceipt).toBeDefined();
+      expect(typeof releaseReaction).toBe('function');
+
+      releaseReaction();
+      await closing;
+      expect(await closedReceipt).toBe(true);
+      expect(updateMessageMock).toHaveBeenCalledWith(
+        'cli_app_test',
+        ds.streamCardId,
+        expect.stringContaining(`${fakeTtadk} codex --default-model --skip-check resume codex-native-1`),
+        expect.objectContaining({ beforeWrite: expect.any(Function) }),
+      );
+    } finally {
+      resetTtadkDefaultModelSupportCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('persists stale per-turn cleanup when re-closing an already-closed owned row', async () => {

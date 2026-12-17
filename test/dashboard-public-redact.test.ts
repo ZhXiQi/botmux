@@ -11,6 +11,7 @@ import {
   redactSettingsForPublic,
   sessionBoardAudienceFor,
 } from '../src/dashboard/public-redact.js';
+import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
 
 // A representative slice of the /api/groups `chats` payload that dashboard.ts
 // builds (memberBots[].oncallChat = { chatId, workingDir } for bound bots).
@@ -198,6 +199,15 @@ describe('redactGroupsForPublic', () => {
 });
 
 describe('redactSchedulesForPublic', () => {
+  it('does not publish personal consent keys or state', () => {
+    const [row] = redactSchedulesForPublic([{ id: 'task', name: 'query',
+      personalRunAuthorizationTaskKey: 'sha256:' + 'a'.repeat(64), personalRunAuthorizationRevision: 'private-revision',
+      personalRunAuthorization: { enabled: true } }]) as any[];
+    expect(row).toEqual({ id: 'task', name: 'query' });
+  });
+  it('does not expose a retained grant through the revocation-only mode',()=>{
+    expect(redactSchedulesForPublic([{id:'task',personalRunAuthorizationMode:'revoke-only'}])).toEqual([{id:'task'}]);
+  });
   it('strips prompt, workingDir, and executable precondition material for anonymous visitors', () => {
     const out = redactSchedulesForPublic(sampleSchedules()) as any[];
     expect(out[0]).not.toHaveProperty('prompt');
@@ -338,6 +348,11 @@ describe('session presentation redaction', () => {
     preview: { path: '/preview/s1/', registeredAt: '2026-08-11T12:00:00.000Z' },
     previewTarget: { host: '127.0.0.1', port: 4173, registeredAt: '2026-08-11T12:00:00.000Z' },
     previewUserText: 'private question',
+    previewTaskTitle: 'private request',
+    previewTaskSince: 12345,
+    previewFixedTitle: true,
+    previewCliTitle: 'private summary',
+    previewRuntime: { model: 'internal-model', reasoningEffort: 'high' },
     previewBotText: 'private answer',
     previewUserFullText: 'private question in full',
     previewBotFullText: 'private answer in full',
@@ -358,6 +373,11 @@ describe('session presentation redaction', () => {
     expect(out[0]).not.toHaveProperty('preview');
     expect(out[0]).not.toHaveProperty('previewTarget');
     expect(out[0]).not.toHaveProperty('previewUserText');
+    expect(out[0]).not.toHaveProperty('previewTaskTitle');
+    expect(out[0]).not.toHaveProperty('previewTaskSince');
+    expect(out[0]).not.toHaveProperty('previewFixedTitle');
+    expect(out[0]).not.toHaveProperty('previewCliTitle');
+    expect(out[0]).not.toHaveProperty('previewRuntime');
     expect(out[0]).not.toHaveProperty('previewBotText');
     expect(out[0]).not.toHaveProperty('previewUserFullText');
     expect(out[0]).not.toHaveProperty('previewBotFullText');
@@ -378,9 +398,44 @@ describe('session presentation redaction', () => {
     expect(workbench[0].lastTurn).toEqual(lastTurn);
   });
 
+  it('keeps blocker status facts for anonymous viewers without leaking prose or message ids', () => {
+    const turnDeliveryBlocks = {
+      t1: {
+        at: 200, dispatchAttempt: 1, messageId: 'om_private_block', reason: 'private customer blocker',
+        terminalStatus: 'completed', resolvedBy: 'om_private_result', resolvedAt: 250,
+        resultSummary: 'private auxiliary result',
+      },
+    };
+    const row = {
+      ...session, status: 'idle', lastMessageAt: 100,
+      lastTurn: { turnId: 't0', outcome: 'delivered', at: 150 },
+      turnDeliveryBlocks: { t1: { ...turnDeliveryBlocks.t1, resolvedBy: undefined, resolvedAt: undefined, resultSummary: undefined } },
+    };
+    const [anonymous] = projectSessionsForAudience([row], 'anonymous') as any[];
+    expect(anonymous.turnDeliveryBlocks).toEqual({ t1: {
+      at: 200, dispatchAttempt: 1, terminalStatus: 'completed',
+    } });
+    expect(deriveSessionTaskStatus(anonymous, 300).kind).toBe('needs_you');
+    const json = JSON.stringify(anonymous);
+    for (const secret of ['private customer blocker', 'private auxiliary result', 'om_private_block', 'om_private_result']) {
+      expect(json).not.toContain(secret);
+    }
+
+    const updated = projectSessionEventForAudience('session.update', {
+      sessionId: 's1', patch: { turnDeliveryBlocks },
+    }, 'anonymous') as any;
+    expect(updated.patch.turnDeliveryBlocks.t1).toEqual({
+      at: 200, dispatchAttempt: 1, terminalStatus: 'completed', resolvedAt: 250, resolvedBy: 'redacted',
+    });
+    const workbench = projectSessionsForAudience([{ ...session, turnDeliveryBlocks }], 'workbench') as any[];
+    expect(workbench[0].turnDeliveryBlocks).toEqual(turnDeliveryBlocks);
+  });
+
   it('applies the same policy to spawned and update SSE bodies', () => {
     const spawned = redactSessionEventForPublic('session.spawned', { session }) as any;
     expect(spawned.session).not.toHaveProperty('gitBranch');
+    expect(spawned.session).not.toHaveProperty('previewTaskSince');
+    expect(spawned.session).not.toHaveProperty('previewFixedTitle');
 
     const updateBody = {
       sessionId: 's1',
@@ -390,6 +445,11 @@ describe('session presentation redaction', () => {
         preview: { path: '/preview/s1/' },
         previewTarget: { host: '127.0.0.1', port: 4173 },
         previewUserText: 'private question',
+        previewTaskTitle: session.previewTaskTitle,
+        previewTaskSince: session.previewTaskSince,
+        previewFixedTitle: session.previewFixedTitle,
+        previewCliTitle: session.previewCliTitle,
+        previewRuntime: session.previewRuntime,
         previewBotText: 'private answer',
         previewBotState: 'replied',
       },
@@ -677,6 +737,14 @@ describe('redactSettingsForPublic', () => {
     expect(out.publicReadOnly).toBe(true);
     expect('scheduleBotGrants' in out).toBe(false);
     expect(JSON.stringify(out)).not.toMatch(/oc_secret|on_controller/);
+  });
+
+  it('hides per-initiator execution-limit identities from tokenless settings', () => {
+    const out = redactSettingsForPublic({ publicReadOnly: true,
+      executionConcurrency: { enabled: true, perInitiator: { ou_private_creator: 1 } } }) as any;
+    expect(out.publicReadOnly).toBe(true);
+    expect(out.executionConcurrency).toBeUndefined();
+    expect(JSON.stringify(out)).not.toContain('ou_private_creator');
   });
 
   it('removes the complete notifier snapshot from tokenless settings', () => {

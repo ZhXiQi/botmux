@@ -9,6 +9,7 @@
 import { describe, it, expect } from 'vitest';
 import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, isFooterOnlyBotCardMention, steerDirectiveMentionNames, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, resolveEventCard, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
 import { parseBotSteerDirective } from '../src/core/bot-steer-directive.js';
+import { replyFooterPresentation } from '../src/services/reply-card-render.js';
 import { buildMarkdownCard, buildReplyCardFooter, buildCanonicalFinalReplyCard, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { stampBotmuxCallbackMarkers, hasBotmuxCallbackMarker, BOTMUX_CALLBACK_MARKER_KEY } from '../src/im/lark/callback-button-marker.js';
@@ -1160,6 +1161,26 @@ describe('Interactive card routing: footer-only bot mentions', () => {
     expect(isFooterOnlyBotCardMention(prefixKey)).toBe(true);
   });
 
+  it.each(['zh', 'en'] as const)('recognizes unbranded session footers in both formats without swallowing body mentions (%s)', locale => {
+    const card = JSON.parse(buildCanonicalFinalReplyCard({
+      markdown: 'Done', recipientOpenId: 'ou_sender_scoped', brand: '', locale,
+      presentation: replyFooterPresentation({ replyFooterSession: true }, 'a1b2c3d4-5678'),
+    }));
+    const footer = card.body.elements.find((el: any) => el.element_id === 'botmux_reply_footer');
+    expect(footer.content).toContain('sid: a1b2c3d4');
+    const [before, after] = footer.content.replace(/^<font[^>]*>|<\/font>$/g, '').split('<at id=ou_sender_scoped></at>');
+    const at = { tag: 'at', user_id: 'ou_sender_scoped', user_name: 'Caller' };
+    const simplified = [{ tag: 'text', text: before }, at, { tag: 'text', text: after }];
+    const body = { tag: 'text', text: 'Done' };
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(true);
+    expect(isFooterOnlyBotCardMention(message({ elements: [[body], simplified] }))).toBe(true);
+    card.body.elements[0].content = '<at id=ou_sender_scoped></at> review';
+    expect(isFooterOnlyBotCardMention(message(card))).toBe(false);
+    expect(isFooterOnlyBotCardMention(message({ elements: [[at, body], simplified] }))).toBe(false);
+    expect(isFooterOnlyBotCardMention(message({ elements: [[body], [...simplified, { tag: 'text', text: REPLY_CARD_FOOTER_MARKER }]] }))).toBe(false);
+    expect(isFooterOnlyBotCardMention(message({ elements: [[{ tag: 'text', text: 'sid: a1b2c3d4 ' }, at]] }))).toBe(false);
+  });
+
   it('recognizes the recipient-only signed footer when the marker trails the @ (brand empty, review R2 #4)', () => {
     // brandLabel='' yields a recipient-only footer: `Sent to: <at …>` followed
     // by the invisible marker (marker AFTER the recipient mention).
@@ -1539,6 +1560,24 @@ describe('botmux internal callback buttons (🔊 语音总结 …) dropped from 
     expect(result.content).toContain('[🖥️ 打开终端]');
   });
 
+  it('drops the CLI runtime upgrade owner button on unstamped legacy cards', () => {
+    const card = {
+      body: { elements: [
+        { tag: 'markdown', content: 'Codex 0.177.1 可用' },
+        { tag: 'action', actions: [
+          { tag: 'button', text: { tag: 'plain_text', content: '一键更新' },
+            value: { action: 'cli_runtime_upgrade_run', nonce: 'abc' } },
+          { tag: 'button', text: { tag: 'plain_text', content: '外部按钮' },
+            value: { action: 'third_party_action' } },
+        ] },
+      ] },
+    };
+    const result = parseApiMessage(makeMsg('interactive', card));
+    expect(result.content).toContain('Codex 0.177.1 可用');
+    expect(result.content).not.toContain('一键更新');
+    expect(result.content).toContain('[外部按钮]');
+  });
+
   it('Format B: real buildReplyCardFooter + real voice button — neither chrome leaks', () => {
     // End-to-end sanity with the REAL builders: footer signature strip (master)
     // and callback-button strip (this change) must jointly leave only the body.
@@ -1621,10 +1660,13 @@ describe('botmux internal callback buttons (🔊 语音总结 …) dropped from 
       'claude-code', 'screenshot', 'nonce-1', undefined, false, false, 'zh', undefined,
       undefined, true, undefined, undefined, undefined, undefined, undefined,
       [], false, undefined, true,
+      undefined, true, undefined, false,
     );
     expect(card).toContain('"toggle_keys_panel"');
     expect(card).toContain('"term_action"');
     expect(card).toContain('"collapsible_panel"');
+    expect(card).toContain('"pin_more_actions"');
+    expect(card).toContain('为所有人固定展开');
     const result = parseApiMessage(makeMsg('interactive', card));
     expect(result.content).toContain('[🖥️ 打开 Web 终端](https://term.example/t)');
     expect(result.content).not.toContain('终端按键');
@@ -1634,6 +1676,9 @@ describe('botmux internal callback buttons (🔊 语音总结 …) dropped from 
     expect(card).toContain('隐藏输出');
     expect(result.content).not.toContain('隐藏输出');
     expect(result.content).not.toContain('导出文字');
+    // The pin control is a botmux callback: unstamped legacy cards must not
+    // flatten its label into the prompt another bot reads.
+    expect(result.content).not.toContain('为所有人固定展开');
   });
 
   it('roundtrip: every callback button in a real egress-stamped card vanishes, jump URL stays', () => {
@@ -1758,6 +1803,69 @@ describe('mergeCardText', () => {
     expect(mergeCardText(textA, textB)).toBe(
       '[卡片: 进度]\n[标签: 需要你]\n[标签: 进行中]\n正文',
     );
+  });
+
+  it('preserves a card_link only A renders, as exact field metadata', () => {
+    const link = 'https://example.invalid/a?id=1&tt_from=synthetic';
+    const textA = `[卡片: 示例文章标题]\n[卡片链接: ${link}]`;
+    const textB = '[卡片: 示例文章标题]\n文章导语';
+    expect(mergeCardText(textA, textB)).toBe(
+      `[卡片: 示例文章标题]\n[卡片链接: ${link}]\n文章导语`,
+    );
+  });
+
+  it('dedupes an identical card_link and never unions arbitrary A links', () => {
+    const link = 'https://example.invalid/a?id=1';
+    const textB = `[卡片: 示例文章标题]\n[卡片链接: ${link}]\n文章导语`;
+    const textA = `[卡片: 示例文章标题]\n[卡片链接: ${link}]\n详情(https://example.invalid/other)`;
+    const merged = mergeCardText(textA, textB);
+    expect(merged.match(/\[卡片链接:/g)).toHaveLength(1);
+    expect(merged).not.toContain('example.invalid/other');
+  });
+});
+
+// ─── card_link: shared card renderer ───────────────────────────────────────
+
+describe('card_link rendering', () => {
+  it('renders the exact top-level card_link URL with its query intact', () => {
+    const card = {
+      title: '示例文章标题',
+      card_link: {
+        url: 'https://example.invalid/article/1?app=synthetic&tt_from=synthetic',
+        android_url: '', ios_url: '', pc_url: '',
+      },
+      elements: [],
+    };
+    expect(extractCardContent(JSON.stringify(card))).toBe(
+      '[卡片: 示例文章标题]\n[卡片链接: https://example.invalid/article/1?app=synthetic&tt_from=synthetic]',
+    );
+  });
+
+  it.each([
+    ['pc_url', 'https://pc.example.invalid/a?x=1'],
+    ['android_url', 'https://android.example.invalid/a?x=2'],
+    ['ios_url', 'https://ios.example.invalid/a?x=3'],
+  ] as const)('falls back to the first non-empty %s when url is empty', (field, url) => {
+    const card_link = { url: '', pc_url: '', android_url: '', ios_url: '', [field]: url };
+    const card = { title: '示例文章标题', card_link, elements: [] };
+    expect(extractCardContent(JSON.stringify(card))).toContain(`[卡片链接: ${url}]`);
+  });
+
+  it('prefers url over a non-empty pc_url', () => {
+    const card = {
+      card_link: { url: 'https://example.invalid/url', pc_url: 'https://example.invalid/pc', android_url: '', ios_url: '' },
+      elements: [],
+    };
+    const out = extractCardContent(JSON.stringify(card));
+    expect(out).toContain('[卡片链接: https://example.invalid/url]');
+    expect(out).not.toContain('example.invalid/pc');
+  });
+
+  it('does not treat arbitrary card URLs as card_link metadata', () => {
+    const card = { elements: [[{ tag: 'a', text: '详情', href: 'https://example.invalid/body-link' }]] };
+    const out = extractCardContent(JSON.stringify(card));
+    expect(out).toContain('详情(https://example.invalid/body-link)');
+    expect(out).not.toContain('[卡片链接:');
   });
 });
 
@@ -2079,6 +2187,34 @@ describe('Post message parsing', () => {
       },
     };
     expect(parseEventMessage(event).parsed.content).toBe(expected);
+  });
+
+  it('keeps blank lines inside a post code block while collapsing them in prose', () => {
+    const post = {
+      content: [[
+        { tag: 'text', text: '前文\n\n\n\n' },
+        { tag: 'code_block', language: 'PLAIN_TEXT', text: 'alpha\n\n\n\nomega\n' },
+        { tag: 'text', text: '\n\n\n后文' },
+      ]],
+    };
+    const expected = '前文\n\n```PLAIN_TEXT\nalpha\n\n\n\nomega\n```\n\n后文';
+
+    expect(parseApiMessage(makeMsg('post', post)).content).toBe(expected);
+    expect(extractAuthoredMessageText('post', JSON.stringify(post))).toBe(expected);
+  });
+
+  it('collapses exactly three newlines in prose on both sides of a code block', () => {
+    const post = {
+      content: [[
+        { tag: 'text', text: 'a\n\n\nb' },
+        { tag: 'code_block', language: '', text: 'c' },
+        { tag: 'text', text: 'd\n\n\ne' },
+      ]],
+    };
+    const expected = 'a\n\nb\n```\nc\n```\nd\n\ne';
+
+    expect(parseApiMessage(makeMsg('post', post)).content).toBe(expected);
+    expect(extractAuthoredMessageText('post', JSON.stringify(post))).toBe(expected);
   });
 
   it('uses a longer fence when post code contains triple backticks', () => {

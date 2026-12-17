@@ -41,10 +41,20 @@ export function boundLarkPlatformPolicy(bot: Pick<BotConfig, 'triggerUserAuth'>)
   return source === 'platform' ? 'platform-only' : 'prefer-bot-app';
 }
 
+/** Whether this bot has a configured local user-OAuth authority. Hosted bots
+ * intentionally have no app secret; their registered HostedOAuthTransport is
+ * exercised by the existing requestUserAuthorization entry point. */
+export function botAppUserOAuthConfigured(
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'clientAssertion' | 'larkTransport'>,
+): boolean {
+  if (!bot.larkAppId) return false;
+  return bot.larkTransport?.mode === 'hosted' || !!bot.larkAppSecret || !!bot.clientAssertion;
+}
+
 export type BoundLarkUserCredential =
   /** Use this token with this application id. `issuer` marks a platform grant,
    *  whose application differs from the bound one by design. */
-  | { ok: true; appId: string; credential: string; issuer?: 'platform' }
+  | { ok: true; appId: string; credential: string; issuer?: 'platform'; grantedScopes?:string[] }
   /** Nothing from the platform side: the caller keeps its bot-app guidance. */
   | { ok: false; reason: 'bot_app_missing' }
   /** The platform decided; `error` tells the agent what the human must do. */
@@ -86,7 +96,7 @@ export async function resolveBoundLarkUserCredential(
   });
   if (platform.state === 'granted') {
     if (platform.identity.tool === 'lark-cli' && 'userAccessToken' in platform.identity && platform.identity.userAccessToken) {
-      return { ok: true, appId: platform.identity.appId, credential: platform.identity.userAccessToken, issuer: 'platform' };
+      return { ok: true, appId: platform.identity.appId, credential: platform.identity.userAccessToken, issuer: 'platform', ...(platform.grantedScopes!==undefined?{grantedScopes:platform.grantedScopes}:{}) };
     }
     // Not transient: retrying returns the same unusable shape.
     return { ok: false, reason: 'platform', error: 'The botmux platform returned a lark-cli credential this machine cannot use. Do not retry; report it to the operator.' };
@@ -153,6 +163,10 @@ export async function platformAuthRequestRedirect(input: {
   botAppToken: (openId: string) => Promise<string | null>;
   /** The scopes `botmux auth request --scope` asked for. */
   scopes?: readonly string[];
+  /** Legacy turn publication is platform-first even when a local grant exists.
+   * Check it again after restart/TTL instead of silently extending the local
+   * grant without ever learning the platform's definite scope refusal. */
+  forcePlatformCheck?: boolean;
 }): Promise<{ error: string; authorizeUrl?: string } | null> {
   const policy = boundLarkPlatformPolicy(input.bot);
   if (policy === 'off') return null;
@@ -161,7 +175,7 @@ export async function platformAuthRequestRedirect(input: {
     if (policy === 'prefer-bot-app') return null;
     return { error: 'This bot takes lark-cli user credentials only from the botmux platform, but this machine is not bound to it. Ask the operator to run botmux bind on the host.' };
   }
-  if (policy === 'prefer-bot-app' && await input.botAppToken(input.openId)) return null;
+  if (policy === 'prefer-bot-app' && !input.forcePlatformCheck && await input.botAppToken(input.openId)) return null;
   const url = platformIncrementalAuthorizeUrl(page, input.scopes ?? []);
   const who = input.delegated ? 'The original user' : 'This user';
   const scoped = url !== page;

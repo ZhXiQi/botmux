@@ -4,9 +4,13 @@ import { isContractOnlyDatabase, sessionContractStore } from './session-contract
 import { sessionContractsEnabled, type ControlKind } from './session-contract.js';
 import { readFileSync, mkdirSync, existsSync, renameSync, readdirSync, unlinkSync, copyFileSync, realpathSync } from 'node:fs';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID, randomBytes } from 'node:crypto';
+import { receiverRunBirthEvidence, runBirthDigest, canonicalRunBirthBinding, type ReceiverRunBirthAuthorization, type RunBirthEvidence } from './run-birth-authorization.js';
+import { resolveCreatorBirth, sealCreatorBirth, verifyCreatorBirth, type CreatorBirth, type CreatorBirthFacts } from './creator-birth.js';
 import { isDeepStrictEqual } from 'node:util';
 import { config } from '../config.js';
+import { readGlobalConfig } from '../global-config.js';
+import { resolveExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
 import { logger } from '../utils/logger.js';
 import type { EntryAgentStatsRow } from '../core/entry-agent.js';
 import { pidExistsEpermAlive } from '../utils/process-alive.js';
@@ -74,7 +78,7 @@ import {
   type PrincipalWorkspaceGroup,
   type PrincipalWorkspaceMember,
 } from '../core/principal-workspace-admission.js';
-import { configuredCodexInstanceBot, newSessionCodexInstanceState, legacyCodexInstanceBinding, type SessionCreationSource } from './codex-instance-pool.js';
+import { configuredCodexInstanceBot, newSessionCodexInstanceState, legacyCodexInstanceBinding, repairLegacyCodexInstanceBinding, type SessionCreationSource } from './codex-instance-pool.js';
 import { isCodexServiceTierCliId } from './codex-service-tier.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.js';
@@ -87,8 +91,9 @@ let sessions: Map<string, Session> = new Map();
 let loaded = false;
 let currentAppId: string | undefined;
 let migratedCodexInstanceConfig: string | undefined;
+let repairedLegacyCodexBindings = false;
 let resolveGroupDefaultModels: ((chatId: string) => Session['groupDefaultModels']) | undefined;
-// Only the store-owning daemon process may create/import the SQLite store.
+// Only the store-owning daemon process may bootstrap or mutate the SQLite store.
 // Workers spawned from a NEWER dist by a still-running OLDER daemon must not
 // bootstrap a .db while that daemon keeps writing JSON — the mixed upgrade
 // window would fork the two representations.
@@ -503,7 +508,7 @@ export function assertSqliteSupported(): void {
   requireSqliteEngine('botmux 会话存储（SQLite 引擎）');
 }
 
-/** Open the store the daemon/worker owns for read-write use (WAL + NORMAL +
+/** Open the store the daemon owns for read-write use (WAL + NORMAL +
  *  busy_timeout, schema ensured). Durability matches the previous JSON
  *  tmp+rename (no fsync) — deliberately not upgraded in this step. */
 function openDbForOwnStore(path: string): SqliteDatabaseLike {
@@ -570,11 +575,11 @@ function ensureMessageProvenanceTrustFenceIdentityColumns(db: SqliteDatabaseLike
   addIfMissing('attempt_id', 'TEXT');
 }
 
-/** Open somebody's store for reading. Read-write first so a stale WAL left by
- *  a crashed daemon can be recovered; fall back to read-only for sandboxed
- *  readers whose grant on the .db is read-only (a live daemon maintains the
- *  -shm they piggyback on). Callers must only SELECT. */
-function openDbForRead(path: string): SqliteDatabaseLike {
+/** Open a store for reading. Workers use a read-only handle on their daemon's
+ *  store. Other readers start with a read-write handle for WAL recovery after
+ *  a crash and fall back to a read-only handle for sandbox mounts. Callers
+ *  must only SELECT. */
+function openDbForRead(path: string, readOnly = false): SqliteDatabaseLike {
   requireSqliteEngine(`会话存储 ${basename(path)} `);
   // A read-write open CREATES a missing file. An empty store planted here
   // would make the owning daemon's `existsSync(db)` import gate skip the
@@ -583,8 +588,9 @@ function openDbForRead(path: string): SqliteDatabaseLike {
   if (!existsSync(path)) throw new Error(`session store ${path} does not exist`);
   let db: SqliteDatabaseLike;
   try {
-    db = openDatabaseSyncOrThrow(path);
-  } catch {
+    db = openDatabaseSyncOrThrow(path, { readOnly });
+  } catch (error) {
+    if (readOnly) throw error;
     db = openDatabaseSyncOrThrow(path, { readOnly: true });
   }
   // NOT a validation point: `busy_timeout` is connection-level and touches no
@@ -610,6 +616,29 @@ let ownStore: OwnSqliteStore | undefined;
 function isTransientStoreContentionError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
   return /database is locked|SQLITE_BUSY|SQLITE_LOCKED|file-lock timeout/i.test(message);
+}
+
+function isMissingSessionsTableError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /no such table: sessions\b/i.test(message);
+}
+
+/** Whether a `sessions.db` missing the `sessions` table is the recognized
+ *  contract-only shape that SessionContractStore creates first (controller-first
+ *  startup). A renamed/backed-up `sessions` table (half-finished migration), an
+ *  extra user object, or any unknown schema is NOT contract-only: the worker
+ *  must keep failing closed instead of reading a possibly non-empty store as
+ *  empty. Classification failure also fails closed. */
+function isRecognizedContractOnlyStore(path: string): boolean {
+  let db: SqliteDatabaseLike | undefined;
+  try {
+    db = openDbForRead(path, true);
+    return isContractOnlyDatabase(db);
+  } catch {
+    return false;
+  } finally {
+    try { db?.close(); } catch { /* connection already gone */ }
+  }
 }
 
 /** Run one owned-row write transaction, optionally borrowing busy_timeout=0.
@@ -852,6 +881,7 @@ export function __testOnly_setAfterPrincipalLaneWorktreeCommit(
 type StoreFileRef = {
   appId: string;
   path: string;
+  readOnly?: true;
 };
 
 export type StorePresence = 'ready' | 'unmigrated' | 'absent';
@@ -895,6 +925,27 @@ function resolveStoreFile(appId: string, dataDir: string): StoreFileRef | undefi
   const dbPath = storeDbPath(appId, dataDir);
   if (existsSync(dbPath)) return { appId, path: dbPath };
   return undefined;
+}
+
+function resolveWorkerStore(appId: string): StoreFileRef | undefined {
+  const dataDir = config.session.dataDir;
+  const ref = resolveStoreFile(appId, dataDir);
+  if (!ref) {
+    if (classifyStorePresence(appId, dataDir) === 'unmigrated') {
+      throw new SessionStoreUnmigratedError(
+        `会话库尚未迁移到 SQLite（${storeJsonFileName(appId)} 仍在，sessions.db 不存在）`,
+      );
+    }
+    return undefined;
+  }
+  const orphaned = orphanedImportSidecars(ref.path);
+  if (orphaned.length > 0) {
+    throw new Error(
+      `session store ${ref.path} has orphaned import sidecars (${orphaned.join(', ')}); `
+      + 'a non-owning process may not recover it',
+    );
+  }
+  return { ...ref, readOnly: true };
 }
 
 /** App ids whose `sessions-<id>.json` exists and whose `.db` does not.
@@ -952,7 +1003,7 @@ function listStoreRefs(dataDir: string, opts: { strict?: boolean } = {}): StoreF
 /** All [key, value] entries of one store. Throws on an unreadable store;
  *  callers decide skip-vs-propagate (capability errors always propagate). */
 function readStoreEntries(ref: StoreFileRef, strict = false): [string, Session][] {
-  const db = openDbForRead(ref.path);
+  const db = openDbForRead(ref.path, ref.readOnly);
   try {
     const rows = db.prepare('SELECT session_id, row FROM sessions').all() as { session_id: string; row: string }[];
     const entries: [string, Session][] = [];
@@ -974,7 +1025,7 @@ function readStoreRowByKey(ref: StoreFileRef, sessionId: string): Session | unde
     const hit = ownStore.selectRow.get(sessionId) as { row: string } | undefined;
     return hit ? JSON.parse(hit.row) as Session : undefined;
   }
-  const db = openDbForRead(ref.path);
+  const db = openDbForRead(ref.path, ref.readOnly);
   try {
     const hit = db.prepare('SELECT row FROM sessions WHERE session_id = ?').get(sessionId) as { row: string } | undefined;
     return hit ? JSON.parse(hit.row) as Session : undefined;
@@ -1158,9 +1209,8 @@ function remoteOwnersEqual(left: RemoteDurableOwner, right: RemoteDurableOwner):
  * Initialise session store for a specific bot.
  * Sessions are stored in `session-stores/{appId}/sessions.db`.
  *
- * `owner: false` marks a non-owning process (worker): it never bootstraps or
- * imports the SQLite store. Only the owning daemon may create the on-disk
- * engine.
+ * `owner: false` marks a non-owning process (worker). It reads committed rows
+ * from the daemon's SQLite store. Only the owner may bootstrap or mutate it.
  */
 export function init(appId: string, opts: {
   owner?: boolean;
@@ -1169,6 +1219,7 @@ export function init(appId: string, opts: {
 } = {}): void {
   if (!appId) throw new Error('session store init(appId) requires a non-empty appId');
   migratedCodexInstanceConfig = undefined;
+  repairedLegacyCodexBindings = false;
   currentAppId = appId;
   resolveGroupDefaultModels = opts.groupDefaultModels;
   sqliteBootstrapAllowed = opts.owner !== false;
@@ -1787,6 +1838,28 @@ function load(): void {
     loaded = true;
     return;
   }
+  if (!sqliteBootstrapAllowed) {
+    // A worker only needs a read snapshot. The daemon's BEGIN IMMEDIATE below
+    // also claims occupancy, and would serialize concurrent worker launches.
+    let workerRef: StoreFileRef | undefined;
+    try {
+      workerRef = resolveWorkerStore(currentAppId);
+      sessions = new Map(workerRef ? readStoreEntries(workerRef) : []);
+    } catch (error) {
+      if (isTransientStoreContentionError(error)) throw error;
+      if (isMissingSessionsTableError(error) && workerRef && isRecognizedContractOnlyStore(workerRef.path)) {
+        // Recognized contract-only db: zero session rows for now. Leave loaded
+        // false so a later load retries once the owner creates the sessions table.
+        sessions = new Map();
+        return;
+      }
+      loadFailure = error instanceof Error ? error : new Error(String(error));
+      logger.error(`Failed to read session store for ${currentAppId}: ${loadFailure.message}`);
+      sessions = new Map();
+    }
+    loaded = true;
+    return;
+  }
   ensureDir();
   const dbFp = getDbPath();
   const jsonFp = getImportJsonPath();
@@ -1795,18 +1868,6 @@ function load(): void {
   // anything reads it, or fail closed so listSessionsStrict() throws instead of
   // answering "there are no durable sessions".
   if (existsSync(dbFp) && orphanedImportSidecars(dbFp).length > 0) {
-    if (!sqliteBootstrapAllowed) {
-      // A worker must not repair a store its still-running daemon owns. Report
-      // unavailable rather than serve the truncated view.
-      loadFailure = new Error(
-        `session store ${dbFp} has orphaned import sidecars (${orphanedImportSidecars(dbFp).join(', ')}); `
-        + 'a non-owning process may not recover it',
-      );
-      logger.error(`Refusing to load poisoned session store as a non-owner: ${loadFailure.message}`);
-      sessions = new Map();
-      loaded = true;
-      return;
-    }
     try {
       withFileLockSync(jsonFp, () => {
         // Re-check under the lock: another owning process may have just fixed it.
@@ -1842,19 +1903,6 @@ function load(): void {
   }
 
   if (!existsSync(dbFp)) {
-    if (!sqliteBootstrapAllowed) {
-      // `owner: false` (a worker) must not create a .db or parse frozen JSON.
-      // A leftover sessions-*.json without a .db is unmigrated — fail closed.
-      const appId = requireCurrentAppId();
-      if (classifyStorePresence(appId, config.session.dataDir) === 'unmigrated') {
-        loadFailure = new SessionStoreUnmigratedError(
-          `会话库尚未迁移到 SQLite（${storeJsonFileName(appId)} 仍在，sessions.db 不存在）`,
-        );
-      }
-      sessions = new Map();
-      loaded = true;
-      return;
-    }
     // First start on the SQLite engine: import this store's pre-SQLite JSON
     // rows (or create an empty store).
     //
@@ -1945,22 +1993,82 @@ function load(): void {
  * selected store, matching listSessionsStrict().
  */
 function loadForWrite(): void {
+  if (!sqliteBootstrapAllowed) {
+    throw new SessionStoreUnavailableError(new Error('session store writes require the owning process'));
+  }
   load();
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   migrateCodexInstanceBindings();
 }
 
 /** Migrate all recoverable rows before first admission/restore, not just active ones. */
+function logLegacyBindingSkip(session: Session, error: unknown): void {
+  // Never log the path itself: it may contain control characters or user data.
+  logger.warn(`Codex legacy binding migration skipped for session ${session.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+/** One malformed historical row must not veto repair of the whole store or
+ *  block every write / startup restore. The durable row is left untouched and
+ *  runtime resolution keeps failing safe via effectiveCodexInstanceBinding. */
+function safeRepairLegacyCodexBinding(session: Session) {
+  try {
+    return repairLegacyCodexInstanceBinding(session);
+  } catch (error) {
+    logLegacyBindingSkip(session, error);
+    return undefined;
+  }
+}
+
+function safeLegacyCodexBinding(session: Session, bot: NonNullable<ReturnType<typeof configuredCodexInstanceBot>>, botHome: string) {
+  try {
+    return legacyCodexInstanceBinding(session, bot, botHome);
+  } catch (error) {
+    logLegacyBindingSkip(session, error);
+    return undefined;
+  }
+}
+
+function rollbackMigrationTransaction(db: OwnSqliteStore['db']): void {
+  // BEGIN IMMEDIATE itself can fail with SQLITE_BUSY, in which case no
+  // transaction is active; an unconditional ROLLBACK would mask the real error.
+  try { db.exec('ROLLBACK'); } catch { /* no active transaction */ }
+}
+
 function migrateCodexInstanceBindings(): void {
+  if (!sqliteBootstrapAllowed || !ownStore) return;
   const bot = configuredCodexInstanceBot(currentAppId);
-  if (!sqliteBootstrapAllowed || !ownStore || !bot?.codexInstancePool) return;
+  if (!bot?.codexInstancePool) {
+    if (repairedLegacyCodexBindings) return;
+    if (!readOwnStoreAllRows(ownStore).some(([, row]) => safeRepairLegacyCodexBinding(row) !== undefined)) {
+      repairedLegacyCodexBindings = true;
+      return;
+    }
+    const repairs: Session[] = [];
+    ownStore.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const durable of readOwnStoreAllRows(ownStore).map(([, row]) => row)) {
+        const binding = safeRepairLegacyCodexBinding(durable);
+        if (!binding) continue;
+        repairs.push({ ...durable, cliInstanceBinding: binding });
+      }
+      for (const next of repairs) persistRow(next, { legacyCodexInstanceBindingRepair: true });
+      ownStore.db.exec('COMMIT');
+    } catch (error) { rollbackMigrationTransaction(ownStore.db); throw error; }
+    repairedLegacyCodexBindings = true;
+    for (const next of repairs) {
+      const cached = sessions.get(next.sessionId);
+      if (cached) Object.assign(cached, next);
+      else sessions.set(next.sessionId, next);
+    }
+    return;
+  }
   const configKey = JSON.stringify([bot.codexInstancePool, bot.cliId, bot.cliRuntime, bot.cliPathOverride, bot.codexAuthSync]);
   if (migratedCodexInstanceConfig === configKey) return;
   const changes: Session[] = [];
   ownStore.db.exec('BEGIN IMMEDIATE');
   try {
    for (const durable of readOwnStoreAllRows(ownStore).map(([, row]) => row)) {
-    const binding = legacyCodexInstanceBinding(durable, bot, botHomePath(dirname(config.session.dataDir), bot.larkAppId));
+    const binding = safeLegacyCodexBinding(durable, bot, botHomePath(dirname(config.session.dataDir), bot.larkAppId));
     if (!binding) continue;
     const cliId = durable.cliId ?? bot.cliId;
     const next: Session = { ...durable, cliInstanceBinding: binding, cliId, agentFrozen: true,
@@ -1971,10 +2079,11 @@ function migrateCodexInstanceBindings(): void {
         context: 'legacy Codex instance migration' })) };
     changes.push(next);
    }
-    for (const next of changes) persistRow(next);
+    for (const next of changes) persistRow(next, { legacyCodexInstanceBindingRepair: true });
     ownStore.db.exec('COMMIT');
-  } catch (error) { ownStore.db.exec('ROLLBACK'); throw error; }
+  } catch (error) { rollbackMigrationTransaction(ownStore.db); throw error; }
   migratedCodexInstanceConfig = configKey;
+  repairedLegacyCodexBindings = true;
   for (const next of changes) {
     const cached = sessions.get(next.sessionId);
     if (cached) Object.assign(cached, next);
@@ -2001,10 +2110,9 @@ function duplicateIds(ids: readonly string[]): string[] {
   return [...duplicates];
 }
 
-/** The connection `load()` attached for this process's own store. Going
- *  through load() is what keeps the import gate and the `owner: false`
- *  contract in one place instead of opening a second connection here (a
- *  read-write open would CREATE the store and poison the import gate). */
+/** Reuse the owner's connection after loadForWrite() has enforced the import
+ *  and ownership gates. Opening a new connection can create an empty store
+ *  and bypass the import gate. */
 function withOwnStoreDb<T>(fn: (db: SqliteDatabaseLike) => T): T {
   loadForWrite();
   return fn(ownStore!.db);
@@ -2199,10 +2307,12 @@ function persistRow(session: Session, options: {
   modelPinWrite?: true;
   sharedThreadOpeningWrite?: true;
   sessionTagWrite?: true;
+  executionCapacityWrite?: true;
   initialEntryAgentHit?: SessionEntryAgentHit;
   promptInjectionWrite?: true;
+  legacyCodexInstanceBindingRepair?: true;
 } = {}): void {
-  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite } = options;
+  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite, legacyCodexInstanceBindingRepair } = options;
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
@@ -2225,6 +2335,16 @@ function persistRow(session: Session, options: {
     else delete session.entryAgentHit;
     if (durable.bytecloudBrokerStrict) session = { ...session, bytecloudBrokerStrict: true };
     if (durable.bytecloudBrokerColdStart) session = { ...session, bytecloudBrokerColdStart: true };
+    if (durable.triggerEnvDigest) session = { ...session, triggerEnvDigest: durable.triggerEnvDigest };
+    // A worker may have allocated the trace after another writer read this row.
+    if (durable.oncallTraceDir) {
+      session = {
+        ...session,
+        oncallTraceDir: durable.oncallTraceDir,
+        oncallTraceRoot: durable.oncallTraceRoot
+          ?? (session.oncallTraceDir === durable.oncallTraceDir ? session.oncallTraceRoot : undefined),
+      };
+    }
     // Late metadata must not rewind creation or erase a received identity.
     const opening = durable.sharedThreadOpening;
     if (opening?.phase && !sharedThreadOpeningWrite) {
@@ -2241,6 +2361,10 @@ function persistRow(session: Session, options: {
     // Only explicit pin writers may change intent. Late metadata copies cannot
     // resurrect a cleared pin or erase a newer choice.
     if (!modelPinWrite) session = { ...session, modelPin: durable.modelPin };
+    // Capacity has a transaction-owned journal. Ordinary whole-row metadata
+    // writers cannot erase a wait/reservation or resurrect a released slot.
+    if (!executionCapacityWrite) session = { ...session, executionCapacity: durable.executionCapacity };
+    if (durable.creatorBirth) session = { ...session, creatorBirth: durable.creatorBirth };
     if (durable.workspaceRetirement) {
       if (session.status !== 'closed') throw new Error('workspace_retired');
       // Late whole-row writers may hold a pre-close copy. Retirement cannot
@@ -2260,6 +2384,19 @@ function persistRow(session: Session, options: {
     }
     if (durable.codexProfile !== undefined) {
       session = { ...session, codexProfile: durable.codexProfile, codexProfileHome: durable.codexProfileHome };
+    }
+    if (durable.cliId === 'codex' && durable.agentFrozen
+      && (session.cliId === undefined || session.cliId === 'codex')
+      && !session.existingAppServerEndpoint) {
+      if (session.cliConfigDir !== undefined && session.cliConfigDir !== durable.cliConfigDir) {
+        throw new Error('Codex config home is immutable');
+      }
+      // Metadata captured before the first launch must not erase the Home or
+      // unfreeze the launch identity and send a resumed CLI to another root.
+      session = { ...session, cliConfigDir: durable.cliConfigDir,
+        cliId: durable.cliId, cliRuntime: durable.cliRuntime ?? session.cliRuntime,
+        cliPathOverride: durable.cliPathOverride ?? session.cliPathOverride,
+        wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: true };
     }
     if (session.serviceTier === undefined && durable.serviceTier !== undefined) {
       session = { ...session, serviceTier: durable.serviceTier };
@@ -2281,14 +2418,19 @@ function persistRow(session: Session, options: {
       };
     }
     if (durable.cliInstanceBinding) {
-      if (session.cliInstanceBinding && JSON.stringify(session.cliInstanceBinding) !== JSON.stringify(durable.cliInstanceBinding)) {
-        throw new Error('Codex instance binding is immutable');
+      const allowedLegacyRepair = legacyCodexInstanceBindingRepair === true
+        && durable.cliInstanceBinding.source === 'legacy'
+        && session.cliInstanceBinding?.source === 'legacy';
+      if (!allowedLegacyRepair) {
+        if (session.cliInstanceBinding && JSON.stringify(session.cliInstanceBinding) !== JSON.stringify(durable.cliInstanceBinding)) {
+          throw new Error('Codex instance binding is immutable');
+        }
+        // Whole-row writers may hold pre-migration objects. Carry forward the
+        // complete routing identity rather than letting them erase one field.
+        session = { ...session, cliInstanceBinding: durable.cliInstanceBinding, creationSource: durable.creationSource,
+          cliId: durable.cliId, cliRuntime: durable.cliRuntime, cliPathOverride: durable.cliPathOverride,
+          wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: durable.agentFrozen };
       }
-      // Whole-row writers may hold pre-migration objects. Carry forward the
-      // complete routing identity rather than letting them erase one field.
-      session = { ...session, cliInstanceBinding: durable.cliInstanceBinding, creationSource: durable.creationSource,
-        cliId: durable.cliId, cliRuntime: durable.cliRuntime, cliPathOverride: durable.cliPathOverride,
-        wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: durable.agentFrozen };
     }
   } else {
     if (options.initialEntryAgentHit) session.entryAgentHit = options.initialEntryAgentHit;
@@ -2342,6 +2484,7 @@ interface SessionCreationIntent {
   source?: SessionCreationSource;
   inherit?: Session;
   messageListenerRun?: Session['messageListenerRun'];
+  messageListenerExecution?: Session['messageListenerExecution'];
   cliLaunchSnapshot?: Session['cliLaunchSnapshot'];
   entryAgentModel?: string;
   webhookEntry?: { connectorId: string; groupChatId?: string };
@@ -2353,6 +2496,7 @@ function initialEntryAgentHit(
   const snapshot = intent.cliLaunchSnapshot;
   if (!snapshot?.entryAgent || intent.inherit) return;
   const selection = {
+    ...(snapshot.entryAlias ? { entryAlias: snapshot.entryAlias } : {}),
     agent: structuredClone(snapshot.entryAgent), cliId: snapshot.cliId,
     model: intent.entryAgentModel ?? snapshot.model,
   };
@@ -2364,16 +2508,206 @@ function initialEntryAgentHit(
   }
 }
 
+export interface SessionBirthIntent extends SessionCreationIntent {
+  triggerEnvDigest?: string;
+  /** Internal receiving component only; public ingress bodies never map these fields. */
+  freezeCreator?: boolean; creatorFacts?: CreatorBirthFacts; creatorBirth?: CreatorBirth; creatorBirthAlarm?: string;
+}
+
+function creatorBirthWithinTransaction(facts?: CreatorBirthFacts, declaration?: CreatorBirth, legacy = false, alarm?: string): CreatorBirth {
+  const db = ownStore!.db;
+  db.exec('CREATE TABLE IF NOT EXISTS creator_birth_authority (id INTEGER PRIMARY KEY CHECK(id=1), key TEXT NOT NULL); CREATE TABLE IF NOT EXISTS creator_birth_nonces (nonce TEXT PRIMARY KEY, subject_id TEXT NOT NULL)');
+  let authority = db.prepare('SELECT key FROM creator_birth_authority WHERE id=1').get() as { key: string } | undefined;
+  if (!authority) {
+    authority = { key: randomBytes(32).toString('base64url') };
+    db.prepare('INSERT INTO creator_birth_authority(id,key) VALUES(1,?)').run(authority.key);
+  }
+  const candidate = declaration ?? sealCreatorBirth(resolveCreatorBirth(currentAppId!, facts, Date.now(), alarm), authority.key);
+  if (alarm) logger.warn(`[creator-birth] receiver=${currentAppId} alarm=${alarm}; using receiver birth`);
+  const verified = verifyCreatorBirth(candidate, { receiverBot: currentAppId!, key: authority.key, consume: nonce => {
+    const result = db.prepare('INSERT OR IGNORE INTO creator_birth_nonces(nonce,subject_id) VALUES(?,?)').run(nonce, candidate.provenance?.evidenceId ?? 'unknown');
+    return Number(result.changes) === 1;
+  } });
+  if (verified.ok && !legacy) return verified.birth;
+  const birth = resolveCreatorBirth(currentAppId!, undefined, Date.now(), verified.ok ? undefined : verified.alarm);
+  if (legacy) birth.provenance = { source: 'legacy', evidenceId: 'inflight_birth_missing_at_rollout' };
+  const fallback = sealCreatorBirth(birth, authority.key);
+  db.prepare('INSERT INTO creator_birth_nonces(nonce,subject_id) VALUES(?,?)').run(fallback.nonce, fallback.provenance.evidenceId);
+  if (!verified.ok) logger.warn(`[creator-birth] receiver=${currentAppId} alarm=${verified.alarm}; using unattributed`);
+  return fallback;
+}
+
+/** Freeze one existing birth without changing execution token/input/worker. */
+/** Freeze one existing birth without changing execution token/input/worker.
+ * When invoked inside a capacity housekeeping batch, the outer mutateExecutionCapacity
+ * already holds an open BEGIN IMMEDIATE on this connection; opening
+ * mutateOwnedSessionsAtomically's own transaction would fail with
+ * "cannot start a transaction within a transaction" and kill every drain tick.
+ * Assign the legacy birth on the batch's snapshot row in-transaction instead; the
+ * outer commit persists the row together with the capacity projection. */
+export function freezeLegacySessionCreatorBirth(sessionId: string): CreatorBirth {
+  if (executionCapacityBatch) {
+    const batchRow = executionCapacityBatch.rows.get(sessionId);
+    if (!batchRow) throw new Error(`legacy birth freeze: capacity batch row missing for ${sessionId}`);
+    batchRow.creatorBirth ??= creatorBirthWithinTransaction(undefined, undefined, true);
+    return batchRow.creatorBirth;
+  }
+  const result = mutateOwnedSessionsAtomically([sessionId], rows => {
+    const row = rows.get(sessionId)!;
+    row.creatorBirth ??= creatorBirthWithinTransaction(undefined, undefined, true);
+    return row.creatorBirth;
+  });
+  return result.result;
+}
+
+/** Receiver-owned generic subject birth, used by the same capacity authority. */
+export function createOwnedCreatorBirth(botId: string, facts?: CreatorBirthFacts, declaration?: CreatorBirth): CreatorBirth {
+  loadForWrite();
+  if (botId !== currentAppId || !ownStore) throw new Error('creator birth requires the receiving owned Bot store');
+  return runOwnedWriteTransaction(ownStore, false, () => creatorBirthWithinTransaction(facts, declaration));
+}
+
+/** Run birth is create-once in the receiving SQLite authority. Retries and
+ * attempts reference its nonce; they never mint it from owner/lastCaller. */
+export function freezeOwnedExecutionCreatorBirth(botId: string, birthId: string, facts?: CreatorBirthFacts, declaration?: CreatorBirth, alarm?: string): { birth: CreatorBirth; reference: import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference } {
+  loadForWrite();
+  if (botId !== currentAppId || !ownStore || !birthId || birthId.length > 1024) throw new Error('execution birth requires the receiving owned Bot store');
+  return runOwnedWriteTransaction(ownStore, false, () => {
+    const db = ownStore!.db;
+    db.exec('CREATE TABLE IF NOT EXISTS execution_creator_births (birth_id TEXT PRIMARY KEY, birth TEXT NOT NULL)');
+    const prior = db.prepare('SELECT birth FROM execution_creator_births WHERE birth_id=?').get(birthId) as { birth: string } | undefined;
+    if (prior && birthId.startsWith('v3_run:') && (JSON.parse(prior.birth) as CreatorBirth).kind !== 'unattributed') {
+      throw new Error('run_birth_authorization_required: prior attributed birth cannot be reissued without exact receiver authorization');
+    }
+    const birth = prior ? JSON.parse(prior.birth) as CreatorBirth : creatorBirthWithinTransaction(facts, declaration, false, alarm);
+    if (!prior) db.prepare('INSERT INTO execution_creator_births(birth_id,birth) VALUES(?,?)').run(birthId, JSON.stringify(birth));
+    return { birth, reference: { receiverBot: botId, birthId, nonce: birth.nonce } };
+  });
+}
+function runBirthAuthorizationTables(): void {
+  ownStore!.db.exec('CREATE TABLE IF NOT EXISTS execution_creator_births (birth_id TEXT PRIMARY KEY, birth TEXT NOT NULL); CREATE TABLE IF NOT EXISTS execution_birth_authorizations (nonce TEXT PRIMARY KEY, birth_id TEXT NOT NULL, evidence TEXT NOT NULL, signature TEXT NOT NULL, reference TEXT NOT NULL)');
+}
+function signRunBirthEvidence(evidence: RunBirthEvidence, reference: import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference): string {
+  const authority = ownStore!.db.prepare('SELECT key FROM creator_birth_authority WHERE id=1').get() as { key: string } | undefined;
+  if (!authority) throw new Error('receiver birth signing authority unavailable');
+  return createHmac('sha256', authority.key).update(JSON.stringify(['botmux-run-birth-authorization/v1', evidence, reference])).digest('base64url');
+}
+/** One BEGIN IMMEDIATE validates the closure-backed receiver context, consumes
+ * its one-use nonce and freezes the birth/ref. No nested transaction or history issuer. */
+export function consumeOwnedRunBirthAuthorization(authorization: ReceiverRunBirthAuthorization, expected: RunBirthEvidence['context']): { birth: CreatorBirth; reference: import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference } {
+  loadForWrite();
+  const evidence = receiverRunBirthEvidence(authorization);
+  if (!evidence || evidence.context.receiverBot !== currentAppId || !ownStore
+    || runBirthDigest(evidence.context) !== runBirthDigest(expected)) throw new Error('run birth authorization/context unverified');
+  return runOwnedWriteTransaction(ownStore, false, () => {
+    // Check again immediately before the atomic consume, including live generation/cancellation.
+    if (!receiverRunBirthEvidence(authorization)) throw new Error('run birth current authorization changed');
+    runBirthAuthorizationTables();
+    const db = ownStore!.db;
+    const birthId = `v3_run:${evidence.context.runId}`;
+    const replay = db.prepare('SELECT evidence,signature,reference FROM execution_birth_authorizations WHERE nonce=?').get(evidence.authorizationNonce) as { evidence: string; signature: string; reference: string } | undefined;
+    if (replay) {
+      const stored = JSON.parse(replay.evidence) as RunBirthEvidence;
+      const reference = JSON.parse(replay.reference) as import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference;
+      if (runBirthDigest(stored) !== runBirthDigest(evidence) || replay.signature !== signRunBirthEvidence(stored, reference)) throw new Error('run birth nonce replay context mismatch');
+      const birth = readOwnedExecutionCreatorBirth(reference);
+      if (!birth) throw new Error('consumed run birth missing');
+      return { birth, reference };
+    }
+    // A fresh receiver process has no WeakMap handle, but a revalidated exact
+    // event/action/context may retry the already consumed durable authorization.
+    const correlated = db.prepare('SELECT nonce,evidence,signature,reference FROM execution_birth_authorizations WHERE birth_id=?').all(birthId) as Array<{ nonce: string; evidence: string; signature: string; reference: string }>;
+    if (correlated.length > 1) throw new Error('run birth durable authorization correlation ambiguous');
+    if (correlated.length === 1) {
+      const row = correlated[0];
+      const stored = JSON.parse(row.evidence) as RunBirthEvidence;
+      const reference = JSON.parse(row.reference) as import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference;
+      if (runBirthDigest(stored.context) === runBirthDigest(evidence.context)
+        && runBirthDigest({ facts: stored.facts }) === runBirthDigest({ facts: evidence.facts })
+        && stored.authorizationNonce === row.nonce && reference.receiverBot === currentAppId && reference.birthId === birthId
+        && row.signature === signRunBirthEvidence(stored, reference)) {
+        const birth = readOwnedExecutionCreatorBirth(reference);
+        if (!birth) throw new Error('consumed correlated run birth missing');
+        return { birth, reference };
+      }
+    }
+    if (evidence.expiresAt <= Date.now() || evidence.issuedAt > Date.now() + 5_000) throw new Error('run birth authorization expired');
+    const prior = db.prepare('SELECT birth FROM execution_creator_births WHERE birth_id=?').get(birthId) as { birth: string } | undefined;
+    // A new nonce cannot legitimize an old, uncorrelated (possibly poisoned) attributed row.
+    if (prior) throw new Error('run birth immutable prior requires the original authorization nonce');
+    const birth = creatorBirthWithinTransaction(evidence.facts, undefined, false,
+      evidence.facts ? undefined : 'run_authorization_creator_unattributed');
+    const reference = { receiverBot: currentAppId!, birthId, nonce: birth.nonce };
+    db.prepare('INSERT INTO execution_creator_births(birth_id,birth) VALUES(?,?)').run(birthId, JSON.stringify(birth));
+    db.prepare('INSERT INTO execution_birth_authorizations(nonce,birth_id,evidence,signature,reference) VALUES(?,?,?,?,?)')
+      .run(evidence.authorizationNonce, birthId, JSON.stringify(evidence), signRunBirthEvidence(evidence, reference), JSON.stringify(reference));
+    return { birth, reference };
+  });
+}
+/** Allocation reads the actual immutable envelope's binding and scope, not prepared.snapshot.
+ * Unknown legacy births remain capped; an uncorrelated attributed prior row never grants attribution. */
+export function readOwnedAuthorizedRunCreatorBirth(reference: import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference, actual: { runId: string; binding?: import('../workflows/v3/grill-state.js').RunChatBinding; scopeDigest: string; action: string }): CreatorBirth | undefined {
+  loadForWrite();
+  if (reference.receiverBot !== currentAppId || reference.birthId !== `v3_run:${actual.runId}` || !ownStore) return undefined;
+  const birth = readOwnedExecutionCreatorBirth(reference);
+  if (!birth) return undefined;
+  const table = ownStore.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='execution_birth_authorizations'").get();
+  if (!table) return birth.kind === 'unattributed' ? birth : undefined;
+  const rows = ownStore.db.prepare('SELECT evidence,signature,reference FROM execution_birth_authorizations WHERE birth_id=?').all(reference.birthId) as Array<{ evidence: string; signature: string; reference: string }>;
+  for (const row of rows) {
+    const evidence = JSON.parse(row.evidence) as RunBirthEvidence;
+    const storedRef = JSON.parse(row.reference) as typeof reference;
+    if (runBirthDigest(storedRef) !== runBirthDigest(reference) || row.signature !== signRunBirthEvidence(evidence, storedRef)) continue;
+    const context = evidence.context;
+    if (context.receiverBot !== currentAppId || context.runId !== actual.runId
+      || context.sessionId !== (actual.binding?.sessionId ?? null)
+      || runBirthDigest(context.binding) !== runBirthDigest(canonicalRunBirthBinding(actual.binding))
+      || context.scopeDigest !== actual.scopeDigest || context.action !== actual.action || context.turnId !== context.birthEventId
+      || (birth.kind !== 'unattributed' && runBirthDigest(evidence.facts) !== runBirthDigest({ receiverBot: birth.receiverBot,
+        kind: birth.kind, stableId: birth.stableId, source: birth.provenance.source, evidenceId: birth.provenance.evidenceId }))) continue;
+    return birth;
+  }
+  return undefined;
+}
+export function readOwnedExecutionCreatorBirth(reference: import('../workflows/v3/runtime-host-contract.js').ExecutionCreatorBirthReference): CreatorBirth | undefined {
+  loadForWrite();
+  if (reference.receiverBot !== currentAppId || !ownStore) return undefined;
+  const session = getOwnedSession(reference.birthId);
+  if (session?.creatorBirth?.nonce === reference.nonce) return structuredClone(session.creatorBirth);
+  const table = ownStore.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='execution_creator_births'").get();
+  if (!table) return undefined;
+  const stored = ownStore.db.prepare('SELECT birth FROM execution_creator_births WHERE birth_id=?').get(reference.birthId) as { birth: string } | undefined;
+  const birth = stored ? JSON.parse(stored.birth) as CreatorBirth : undefined;
+  if (birth?.receiverBot !== reference.receiverBot || birth.nonce !== reference.nonce) return undefined;
+  if (reference.birthId.startsWith('v3_run:') && birth.kind !== 'unattributed') {
+    const correlated = ownStore.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='execution_birth_authorizations'").get();
+    if (!correlated) return undefined;
+    const rows = ownStore.db.prepare('SELECT evidence,signature,reference FROM execution_birth_authorizations WHERE birth_id=?').all(reference.birthId) as Array<{ evidence: string; signature: string; reference: string }>;
+    const valid = rows.some(row => {
+      const evidence = JSON.parse(row.evidence) as RunBirthEvidence;
+      const ref = JSON.parse(row.reference) as typeof reference;
+      return runBirthDigest(ref) === runBirthDigest(reference) && row.signature === signRunBirthEvidence(evidence, ref)
+        && evidence.context.receiverBot === reference.receiverBot && `v3_run:${evidence.context.runId}` === reference.birthId
+        && evidence.context.turnId === evidence.context.birthEventId
+        && runBirthDigest(evidence.facts) === runBirthDigest({ receiverBot: birth.receiverBot, kind: birth.kind,
+          stableId: birth.stableId, source: birth.provenance.source, evidenceId: birth.provenance.evidenceId });
+    });
+    if (!valid) return undefined;
+  }
+  return birth;
+}
+
 function buildNewSession(
   chatId: string,
   rootMessageId: string,
   title: string,
   chatType?: 'group' | 'p2p',
   scope?: 'thread' | 'chat',
-  intent: SessionCreationIntent = {},
+  intent: SessionBirthIntent = {},
 ): Session {
   const bot = configuredCodexInstanceBot(currentAppId);
   const source = intent.source ?? 'other';
+  const triggerEnvDigest = intent.triggerEnvDigest ?? intent.inherit?.triggerEnvDigest;
   const selected = intent.cliLaunchSnapshot;
   const effectiveCliId = selected?.cliId ?? bot?.cliId;
   const useBotCodex = bot?.cliId === 'codex' && effectiveCliId === 'codex' && !selected?.wrapperCli;
@@ -2384,7 +2718,12 @@ function buildNewSession(
   } : bot && (!selected || useBotCodex) ? newSessionCodexInstanceState(bot, source) : {};
   const session: Session = {
     sessionId: randomUUID(),
+    ...(triggerEnvDigest ? { triggerEnvDigest } : {}),
     ...(intent.messageListenerRun ? { messageListenerRun: { ...intent.messageListenerRun } } : {}),
+    ...(intent.messageListenerExecution ? { messageListenerExecution: { ...intent.messageListenerExecution } } : {}),
+    ...(intent.messageListenerExecution ? { messageListenerExecutions: {
+      [intent.messageListenerExecution.turnId]: { ...intent.messageListenerExecution },
+    } } : {}),
     chatId,
     chatType,
     rootMessageId,
@@ -2410,6 +2749,10 @@ function buildNewSession(
       reasoningEffort: selected.reasoningEffort ?? undefined,
     } : {}),
   };
+  if ((intent.freezeCreator || intent.creatorFacts || intent.creatorBirth || intent.source)
+    && resolveExecutionConcurrencyPolicy(readGlobalConfig().executionConcurrency, bot?.executionConcurrency).enabled) {
+    session.creatorBirth = creatorBirthWithinTransaction(intent.creatorFacts, intent.creatorBirth, false, intent.creatorBirthAlarm);
+  }
   if (!intent.inherit && source === 'ordinary-feishu' && useBotCodex
     && bot?.existingAppServer?.newTopics === 'create') {
     session.cliId = 'codex';
@@ -2433,14 +2776,83 @@ export function createSession(
   title: string,
   chatType?: 'group' | 'p2p',
   scope?: 'thread' | 'chat',
-  intent: SessionCreationIntent = {},
+  intent: SessionBirthIntent = {},
 ): Session {
   loadForWrite();
-  const session = buildNewSession(chatId, rootMessageId, title, chatType, scope, intent);
-  persistRow(session, { initialEntryAgentHit: initialEntryAgentHit(intent, chatId, chatType) });
+  const session = runOwnedWriteTransaction(ownStore!, false, () => {
+    const created = buildNewSession(chatId, rootMessageId, title, chatType, scope, intent);
+    persistRow(created, { initialEntryAgentHit: initialEntryAgentHit(intent, chatId, chatType) });
+    return created;
+  });
   sessions.set(session.sessionId, session);
   logger.info(`Created session ${session.sessionId} (thread: ${rootMessageId})`);
   return session;
+}
+
+/** Internal execution birth never inherits a conversational owner or chat merge.
+ * Only the host control ledger supplies this binding, not a model RPC body. */
+export interface InternalTaskSessionBinding {
+  sourceAppId: string; parentTaskId: string; taskId: string; planRevision: number; attempt: number; eventId: string;
+}
+export interface InternalTaskSessionMarker extends InternalTaskSessionBinding {
+  phase: 'reserved' | 'dispatching' | 'submitted'; dispatchToken?: string;
+  authorityMode?: 'independent' | 'original-user'; authorityBindingId?: string;
+}
+export type InternalTaskSession = Session & { internalTask: InternalTaskSessionMarker };
+export function hasInternalTaskSessionBinding(session: Session): boolean {
+  return Object.hasOwn(session, 'internalTask');
+}
+export function createInternalTaskSession(input: {
+  sessionId: string; larkAppId: string; chatId: string; rootMessageId: string; title: string;
+  workingDir: string; binding: InternalTaskSessionBinding;
+}): InternalTaskSession {
+  if (currentAppId !== input.larkAppId || !/^[a-f0-9-]{36}$/.test(input.sessionId)
+    || !input.chatId || !input.rootMessageId || !input.workingDir || !input.binding.sourceAppId
+    || !input.binding.parentTaskId || !input.binding.taskId || !input.binding.eventId
+    || !Number.isSafeInteger(input.binding.planRevision) || input.binding.planRevision < 1
+    || !Number.isSafeInteger(input.binding.attempt) || input.binding.attempt < 1) throw new Error('invalid_internal_session_birth');
+  loadForWrite();
+  const session = runOwnedWriteTransaction(ownStore!, false, () => {
+    const existing = ownStore!.selectRow.get(input.sessionId) as { row: string } | undefined;
+    if (existing) {
+      const stored = JSON.parse(existing.row) as InternalTaskSession;
+      if (stored.larkAppId !== input.larkAppId || stored.chatId !== input.chatId || stored.rootMessageId !== input.rootMessageId
+        || stored.workingDir !== input.workingDir || !stored.internalTask
+        || Object.entries(input.binding).some(([key, value]) => stored.internalTask[key as keyof InternalTaskSessionBinding] !== value)) throw new Error('internal_session_identity_conflict');
+      return stored;
+    }
+    const created = buildNewSession(input.chatId, input.rootMessageId, input.title, 'group', 'thread', {
+      source: 'other', freezeCreator: true,
+      creatorFacts: { receiverBot: input.larkAppId, kind: 'connector/service', stableId: `internal:${input.binding.sourceAppId}`,
+        source: 'service', evidenceId: input.binding.eventId },
+    }) as InternalTaskSession;
+    created.sessionId = input.sessionId; created.larkAppId = input.larkAppId;
+    created.workingDir = input.workingDir; created.promptInjection = 'none';
+    created.internalTask = { ...input.binding, phase: 'reserved' };
+    persistRow(created); return created;
+  });
+  sessions.set(session.sessionId, session); return session;
+}
+/** The launch boundary is irreversible without native receipt reconciliation. */
+export function claimInternalTaskSessionStart(sessionId: string, dispatchToken: string,
+  authority: { mode: 'independent' | 'original-user'; bindingId?: string }): boolean {
+  if (typeof dispatchToken !== 'string' || !dispatchToken || !authority || !['independent', 'original-user'].includes(authority.mode)
+    || (authority.mode === 'original-user' && (typeof authority.bindingId !== 'string' || !authority.bindingId))) throw new Error('internal_session_authority_missing');
+  return mutateOwnedSessionsAtomically([sessionId], rows => {
+    const session = rows.get(sessionId) as InternalTaskSession;
+    if (!session.internalTask || session.status !== 'active' || session.internalTask.phase !== 'reserved') return false;
+    session.internalTask.phase = 'dispatching'; session.internalTask.dispatchToken = dispatchToken;
+    session.internalTask.authorityMode = authority.mode;
+    if (authority.bindingId) session.internalTask.authorityBindingId = authority.bindingId;
+    return true;
+  }).result;
+}
+export function markInternalTaskSessionSubmitted(sessionId: string, dispatchToken: string): void {
+  mutateOwnedSessionsAtomically([sessionId], rows => {
+    const session = rows.get(sessionId) as InternalTaskSession;
+    if (!session.internalTask || session.internalTask.phase !== 'dispatching' || session.internalTask.dispatchToken !== dispatchToken) throw new Error('internal_session_dispatch_claim_lost');
+    session.internalTask.phase = 'submitted';
+  });
 }
 
 /**
@@ -2458,7 +2870,7 @@ export function createSessionWithOwnedMutation<T>(
     title: string;
     chatType?: 'group' | 'p2p';
     scope?: 'thread' | 'chat';
-    intent?: { source?: SessionCreationSource; inherit?: Session };
+    intent?: SessionBirthIntent;
     ownedSessionIds: readonly string[];
     /** Fail fast with SessionStoreBusyError instead of blocking the daemon's
      * event loop behind the connection's normal busy_timeout. */
@@ -2475,17 +2887,11 @@ export function createSessionWithOwnedMutation<T>(
   if (!store) {
     throw new SessionStoreUnavailableError(new Error('owned session store is not attached'));
   }
-  const created = buildNewSession(
-    args.chatId,
-    args.rootMessageId,
-    args.title,
-    args.chatType,
-    args.scope,
-    args.intent,
-  );
+  let created!: Session;
   const fresh = new Map<string, Session>();
   let result!: T;
   runOwnedWriteTransaction(store, args.nonblocking === true, () => {
+    created = buildNewSession(args.chatId, args.rootMessageId, args.title, args.chatType, args.scope, args.intent);
     for (const sessionId of unique) {
       const hit = store.selectRow.get(sessionId) as { row: string } | undefined;
       if (!hit) throw new Error(`atomic session creation cannot find ${sessionId}`);
@@ -2546,6 +2952,7 @@ export function createDispatchLaunchSession(input: {
 }
 
 export function getSession(sessionId: string): Session | undefined {
+  if (!sqliteBootstrapAllowed) return getSessionFresh(sessionId) ?? findInOtherFiles(sessionId);
   load();
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   return sessions.get(sessionId) ?? findInOtherFiles(sessionId);
@@ -2583,8 +2990,23 @@ export function getOwnedSession(sessionId: string): Session | undefined {
 }
 
 /** Cross-process fresh read. SQLite: a point SELECT observes the last committed
- *  write (WAL orders the daemon against offline CLI writers). */
+ *  write. Workers read one row without attaching an owned store or populating
+ *  the snapshot used by listSessions(). */
 export function getSessionFresh(sessionId: string): Session | undefined {
+  if (currentAppId && !sqliteBootstrapAllowed) {
+    if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
+    let workerRef: StoreFileRef | undefined;
+    try {
+      workerRef = resolveWorkerStore(currentAppId);
+      return workerRef ? readStoreRowByKey(workerRef, sessionId) : undefined;
+    } catch (error) {
+      if (isMissingSessionsTableError(error) && workerRef && isRecognizedContractOnlyStore(workerRef.path)) {
+        return undefined;
+      }
+      if (error instanceof SessionStoreSqliteUnavailableError || isTransientStoreContentionError(error)) throw error;
+      throw new SessionStoreUnavailableError(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
   load();
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   // Same rule as load(): a process that never called init() (a workflow worker
@@ -2631,6 +3053,7 @@ function findInOtherFiles(sessionId: string): Session | undefined {
 
 export function cleanupSessionBridgeSendMarkersNow(sessionId: string): void {
   try { unlinkSync(join(config.session.dataDir, 'turn-sends', `${sessionId}.jsonl`)); } catch { /* absent/best effort */ }
+  try { unlinkSync(join(config.session.dataDir, 'antigravity-background-deliveries', `${sessionId}.json`)); } catch { /* absent/best effort */ }
   try { unlinkSync(crossChatFollowThreadPath(config.session.dataDir, sessionId)); } catch { /* absent/best effort */ }
 }
 
@@ -3304,6 +3727,155 @@ export function updateDeploymentContinuation(
  * caller-visible objects are updated only after COMMIT, so a failed coordinator
  * election cannot publish half of a multi-row authority transition in memory.
  */
+type ExecutionCapacityState = import('./execution-capacity.js').ExecutionCapacityState;
+
+function parseExecutionCapacityState(raw: string, botId: string): ExecutionCapacityState {
+  const value = JSON.parse(raw) as ExecutionCapacityState;
+  if (value.version !== 1 || value.botId !== botId || !Number.isSafeInteger(value.nextOrder)
+    || !value.records || typeof value.records !== 'object' || Array.isArray(value.records)) {
+    throw new Error('invalid executing-session capacity journal');
+  }
+  for (const [id, record] of Object.entries(value.records)) {
+    if (!record || record.sessionId !== id || typeof record.initiator !== 'string'
+      || !Number.isSafeInteger(record.order) || record.order < 1
+      || !['reserved', 'executing', 'waiting_for_capacity', 'idle', 'reconciliation_required', 'cancelled', 'rejected'].includes(record.phase)
+      || !Array.isArray(record.pending) || !Array.isArray(record.inFlight) || !Array.isArray(record.history)
+      || (record.token !== undefined && (typeof record.token !== 'string' || !record.token))
+      || (['reserved', 'executing'].includes(record.phase) && !record.token)) {
+      throw new Error('invalid executing-session capacity reservation');
+    }
+    for (const input of [...record.pending, ...record.inFlight, ...record.history]) {
+      if (!input || typeof input.id !== 'string' || typeof input.turnId !== 'string'
+        || !input.payload || typeof input.payload.content !== 'string'
+        || !['prepared', 'attempted', 'submitted', 'terminal'].includes(input.state)) {
+        throw new Error('invalid executing-session capacity input receipt');
+      }
+    }
+  }
+  value.records = Object.assign(Object.create(null), value.records);
+  return value;
+}
+
+let executionCapacityBatch: {
+  botId: string; state: ExecutionCapacityState; rows: Map<string, Session>;
+} | undefined;
+
+/** One Bot tick shares one fresh ledger/session snapshot and one commit.
+ * The callback must contain decisions only, never asynchronous or external I/O. */
+export function runExecutionCapacityHousekeeping<T>(botId: string, decide: () => T): T {
+  if (executionCapacityBatch) throw new Error('nested execution capacity housekeeping');
+  return mutateExecutionCapacity(botId, (state, rows) => {
+    executionCapacityBatch = { botId, state, rows };
+    try { return decide(); } finally { executionCapacityBatch = undefined; }
+  });
+}
+
+/** A single per-Bot durable authority; SELECT all participating rows, decision,
+ * queue order and reservation publication happen under one BEGIN IMMEDIATE.
+ * No process-cache count or asynchronous fork can race this reservation. */
+export function mutateExecutionCapacity<T>(
+  botId: string,
+  mutate: (state: ExecutionCapacityState, fresh: Map<string, Session>) => T,
+  unchanged?: {
+    sessionId: string;
+    result: T;
+    /** Pure proof against the fresh ledger and exact row, inside the same
+     * occupancy-checked transaction. Never use a cached screen tuple here. */
+    matches(state: Readonly<ExecutionCapacityState>, row: Readonly<Session>): boolean;
+  },
+): T {
+  if (executionCapacityBatch) {
+    if (executionCapacityBatch.botId !== botId) throw new Error('execution capacity batch receiver mismatch');
+    return mutate(executionCapacityBatch.state, executionCapacityBatch.rows);
+  }
+  loadForWrite();
+  if (botId !== currentAppId || !ownStore) throw new Error('execution capacity requires the owned Bot session store');
+  const store = ownStore;
+  const changed = new Map<string, Session>();
+  const result = runOwnedWriteTransaction(store, false, () => {
+    // A copied old daemon's store handle is not current receiver ownership.
+    const owner = readOccupancyInTxn(store.db);
+    if ((owner && (!occupancyHolder || owner.ownerPid !== occupancyHolder.pid || owner.bootId !== occupancyHolder.bootId))
+      || (occupancyHolder && !owner)) throw new Error('execution capacity receiver occupancy displaced');
+    store.db.exec('CREATE TABLE IF NOT EXISTS executing_session_capacity (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL)');
+    const hit = store.db.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string } | undefined;
+    const state: ExecutionCapacityState = hit ? parseExecutionCapacityState(hit.value, botId)
+      : { version: 1, botId, nextOrder: 1, records: Object.create(null) };
+    // A read-only observation must retain the same receiver and revision
+    // fences as a mutation, even when no ledger value would change.
+    for (const record of Object.values(state.records)) {
+      const revision = record.revision ?? 0;
+      if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('invalid execution capacity CAS revision');
+    }
+    if (unchanged) {
+      const entry = store.db.prepare('SELECT row FROM sessions WHERE session_id = ?').get(unchanged.sessionId) as { row: string } | undefined;
+      const row = entry ? JSON.parse(entry.row) as Session : undefined;
+      if (row?.sessionId === unchanged.sessionId && unchanged.matches(state, row)) return unchanged.result;
+    }
+    const recordBefore = new Map(Object.entries(state.records).map(([id, record]) =>
+      [id, { value: JSON.stringify(record), revision: record.revision ?? 0 }] as const));
+    const rows = new Map<string, Session>();
+    const before = new Map<string, string>();
+    for (const entry of store.selectAll.all() as { session_id: string; row: string }[]) {
+      // A corrupt row must fail closed, not disappear from a capacity count.
+      const row = JSON.parse(entry.row) as Session;
+      rows.set(entry.session_id, row);
+      before.set(entry.session_id, JSON.stringify(row.executionCapacity));
+    }
+    const outcome = mutate(state, rows);
+    for (const [id, record] of Object.entries(state.records)) {
+      const prior = recordBefore.get(id);
+      if (!prior || JSON.stringify(record) !== prior.value) {
+        const revision = (prior?.revision ?? 0) + 1;
+        if (!Number.isSafeInteger(revision)) throw new Error('execution capacity CAS revision exhausted');
+        record.revision = revision;
+      }
+    }
+    const serialized = JSON.stringify(state);
+    // Validate the complete transaction result before either ledger or Session projections commit.
+    parseExecutionCapacityState(serialized, botId);
+    for (const [id, row] of rows) if (JSON.stringify(row.executionCapacity) !== before.get(id)) {
+      persistRow(row, { executionCapacityWrite: true });
+      changed.set(id, row);
+    }
+    if (serialized !== hit?.value) {
+      store.db.prepare('INSERT INTO executing_session_capacity (id, value) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value').run(serialized);
+    }
+    return outcome;
+  });
+  // Publish projections only after commit; other fields still belong to their
+  // existing exact mutation writers and are not overwritten from this snapshot.
+  for (const [id, row] of changed) {
+    const cached = sessions.get(id);
+    if (cached) {
+      cached.executionCapacity = structuredClone(row.executionCapacity);
+      // A housekeeping batch may grandfather-freeze a legacy creatorBirth on the
+      // row inside the transaction; publish that durable identity to the live
+      // cached session too so the next admission does not re-freeze it.
+      if (row.creatorBirth && !cached.creatorBirth) cached.creatorBirth = structuredClone(row.creatorBirth);
+    }
+  }
+  return result;
+}
+
+export function executionCapacityOwnedBotId(): string | undefined {
+  if (!currentAppId || !sqliteBootstrapAllowed) return undefined;
+  loadForWrite(); // Installation attaches the already selected receiver, never switches it.
+  return ownStore ? currentAppId : undefined;
+}
+
+export function readExecutionCapacityState(botId: string): ExecutionCapacityState | undefined {
+  if (executionCapacityBatch) {
+    if (executionCapacityBatch.botId !== botId) throw new Error('execution capacity batch receiver mismatch');
+    return executionCapacityBatch.state;
+  }
+  loadForWrite();
+  if (botId !== currentAppId || !ownStore) throw new Error('execution capacity requires the owned Bot session store');
+  if (!ownStore.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='executing_session_capacity'").get()) return undefined;
+  const hit = ownStore.db.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string } | undefined;
+  return hit ? parseExecutionCapacityState(hit.value, botId) : undefined;
+}
+
 export function mutateOwnedSessionsAtomically<T>(
   sessionIds: readonly string[],
   mutate: (fresh: Map<string, Session>) => T,
@@ -4274,7 +4846,7 @@ function shadowRoutingAnchor(sourceSessionId: string, laneId: string): string {
 
 const PRINCIPAL_LANE_RUNTIME_KEYS = [
   'cliId', 'promptInjection', 'cliLaunchSnapshot', 'cliInstanceBinding', 'cliRuntime', 'cliPathOverride',
-  'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'modelBackendVariant',
+  'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'qoderEffortIntent', 'qoderMode', 'modelBackendVariant',
   'backendType', 'mojoIdentity', 'mojoIdentityHostDefault',
   'sandbox', 'sandboxPaths', 'sandboxHidePaths',
   'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools',
@@ -6075,7 +6647,7 @@ export function readEntryAgentStats(appId: string): EntryAgentStatsRow[] {
     )
     SELECT hit, count(*) AS count FROM hits WHERE hit IS NOT NULL
     GROUP BY json_extract(hit, '$.source', '$.connectorId', '$.groupChatId',
-                          '$.agent.kind', '$.agent.selectionKey', '$.agent.agentId', '$.cliId', '$.model')
+                          '$.agent.kind', '$.agent.selectionKey', '$.agent.agentId', '$.cliId', '$.model', '$.entryAlias')
   `).all() as { hit: string; count: number }[];
   return rows.map(({ hit, count }) => ({ ...JSON.parse(hit), count }));
 }

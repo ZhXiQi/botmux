@@ -1,3 +1,4 @@
+import type { AgentAlias } from '../core/agent-template-selector.js';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -40,12 +41,19 @@ export interface ConnectorDefinition {
   target: {
     mode: ConnectorTargetMode;
     kind: ConnectorTargetKind;
+    agentAliases?: AgentAlias[];
+    agentAliasPath?: string;
     agent?: EntryAgent;
     botId: string;
     botIds?: string[];
     chatId?: string;
     allowChats?: string[];
     workflowId?: string;
+    /** Absolute directory set by a Dashboard administrator on a turn connector.
+     *  A webhook request may name `workingDir` in its body for the new session
+     *  it opens; that directory must resolve inside this root. Absent = the
+     *  body field is ordinary event data and selects no directory. */
+    workingDirRoot?: string;
   };
   promptEnvelope: {
     sourceName: string;

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { shouldWriteNow } from '../src/utils/input-gate.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import {
   handoffQueuedDurableInputsOnBackendExit,
@@ -165,6 +166,25 @@ describe('mergeQueuedCliInput', () => {
       turnId: 'im-2',
       vcMeetingImTurnOrigin: { ...imOrigin, larkMessageId: 'im-2' },
     })).toBe(true);
+  });
+  it('preserves every journal lineage and the earliest save age when two restored inputs merge', () => {
+    const trustedCaller = {
+      requestUserOpenId: 'ou_same', requestLarkAppId: 'app', senderType: 'user' as const,
+    };
+    const pending = [{
+      content: 'first', turnId: 'om_first', trustedCaller,
+      unsentInputRecovery: { ids: ['journal-first'], savedAtMs: 1_000 },
+    }];
+    const next = {
+      content: 'second', turnId: 'om_second', trustedCaller,
+      unsentInputRecovery: { ids: ['journal-second', 'journal-folded'], savedAtMs: 2_000 },
+    };
+
+    expect(mergeQueuedCliInput(pending, next)).toBe(true);
+
+    expect(pending[0]?.unsentInputRecovery).toEqual({
+      ids: ['journal-first', 'journal-second', 'journal-folded'], savedAtMs: 1_000,
+    });
   });
 });
 
@@ -647,6 +667,34 @@ describe('automatic schedule enqueue coalescing', () => {
     expect(pendingMessages[0]).toMatchObject(latest);
     expect(pendingMessages[0].content).toBe(latest.content);
     expect(rejected).toEqual([expect.objectContaining({ type: 'turn_input_rejected', turnId: old.turnId })]);
+  });
+
+  it('logs a flush request, not a PTY write, while the new input is still queued behind a schedule', () => {
+    const pendingMessages: any[] = [item(1)];
+    const logs: string[] = [];
+    const flushPending = vi.fn();
+    const sendToPty = sender({
+      pendingMessages, initPromptMaterialized: true, backend: {}, cliAdapter: {},
+      freshnessInputQueue: { enqueueNormal: (next: any) => pendingMessages.push(next) },
+      runtimePtyInputPolicy: () => ({ supportsTypeAhead: true }), pendingInputAllowsTypeAhead,
+      activeTurnBlocks: () => false, directRpcTurnBlocksTypeAhead: () => false,
+      programStatusBlockedHoldsTypeAhead: () => false,
+      shouldWriteNow, isPromptReady: false, isFlushing: false, awaitingFirstPrompt: false,
+      commandLineWritesPending: 0, piSubmitReadyGate: { shouldHold: () => false },
+      shouldHoldCodexRunnerInput: () => false, sessionRenameInFlight: () => false,
+      recoverSessionRenameAfterPersistentReattach: () => false,
+      preemptActiveTurnForNewMessage: () => false, flushPending,
+      log: (line: string) => logs.push(line), cliName: () => 'Claude',
+      send: vi.fn(),
+    });
+
+    expect(sendToPty('live human follow-up', 'om_human', {
+      trustedCaller: { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' },
+    })).toBe(true);
+    expect(flushPending).toHaveBeenCalledOnce();
+    expect(pendingMessages).toHaveLength(2);
+    expect(logs).toEqual([expect.stringContaining('Flush requested for queued message (2 pending)')]);
+    expect(logs.some(line => line.startsWith('Writing to PTY:'))).toBe(false);
   });
 
   it('preserves ordinary messages, dashboard/manual turns, other tasks and recovery continuations', () => {

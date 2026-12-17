@@ -14,12 +14,21 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // ─── Mock external modules ──────────────────────────────────────────────────
 
-vi.mock('node:fs', () => ({
-  existsSync: vi.fn(() => true),
-  readFileSync: vi.fn(() => '{}'),
-  statSync: vi.fn(() => ({ isDirectory: () => true })),
-  writeFileSync: vi.fn(),
-}));
+// Spread the real module first: the import graph now reaches qoder-isolated-home
+// (via adapters/cli/read-isolation.js), which reads `node:fs` constants at
+// module eval. A factory returning only the four fakes would make Vitest throw
+// "No constants export is defined on the node:fs mock" at load. The four
+// methods this suite isolates keep their deterministic fakes.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    existsSync: vi.fn(() => true),
+    readFileSync: vi.fn(() => '{}'),
+    statSync: vi.fn(() => ({ isDirectory: () => true })),
+    writeFileSync: vi.fn(),
+  };
+});
 
 vi.mock('../src/config.js', () => ({
   config: {
@@ -190,6 +199,7 @@ vi.mock('../src/utils/user-token.js', () => ({
   generateAuthUrl: vi.fn(),
   getTokenStatus: vi.fn(),
   resolveUserToken: vi.fn(),
+  resolveUserTokenWithScopes: vi.fn(async () => null),
   DOC_COMMENT_OAUTH_SCOPES: [],
   FEED_GROUP_OAUTH_SCOPES: [],
 }));
@@ -238,7 +248,7 @@ vi.mock('../src/setup/bot-config-editor.js', () => ({
   resolveCliId: vi.fn(),
   findInvalidAllowedUserEntries: vi.fn(() => []),
 }));
-vi.mock('../src/core/closed-session-card.js', () => ({ buildClosedSessionCard: vi.fn() }));
+vi.mock('../src/core/closed-session-card.js', () => ({ buildClosedSessionCardAsync: vi.fn() }));
 vi.mock('../src/setup/cli-selection.js', () => ({ ttadkConfigModelChoices: vi.fn(() => []) }));
 vi.mock('../src/core/session-activity.js', () => ({
   publishAttentionPatch: vi.fn(),
@@ -549,6 +559,36 @@ describe('/retry command', () => {
     expect(payload.codexAppInput).toBeDefined();
     expect(payload.codexAppInput.text).toBe('fix the flaky test');
     expect(payload.codexAppInput.clientUserMessageId).toBeUndefined();
+  });
+
+  it('carries failed-turn attachments so Qoder native vision paths are rebuilt on /retry', async () => {
+    const image = { type: 'image' as const, path: '/tmp/retry-command.png', name: 'retry-command.png', resourceKey: 'img_cmd' };
+    const ds = makeDaemonSession({
+      worker: aliveWorker() as any,
+      session: makeSession({
+        lastFailedTurn: makeFailedTurn({ attachments: [image] }),
+      }),
+    });
+    const deps = makeDeps(ds);
+    await handleCommand('/retry', ROOT_ID, makeLarkMessage('/retry'), deps, LARK_APP_ID);
+
+    const payload = sendWorkerInput.mock.calls[0][1];
+    expect(payload.attachments).toEqual([image]);
+  });
+
+  it('carries localImages-only failed-turn paths on /retry without attachments', async () => {
+    const ds = makeDaemonSession({
+      worker: aliveWorker() as any,
+      session: makeSession({
+        lastFailedTurn: makeFailedTurn({ localImages: ['/tmp/retry-local-only.png'] }),
+      }),
+    });
+    const deps = makeDeps(ds);
+    await handleCommand('/retry', ROOT_ID, makeLarkMessage('/retry'), deps, LARK_APP_ID);
+
+    const payload = sendWorkerInput.mock.calls[0][1];
+    expect(payload.localImages).toEqual(['/tmp/retry-local-only.png']);
+    expect(payload.attachments).toBeUndefined();
   });
 
   it('is registered as a daemon command (anti-regression)', () => {

@@ -10,6 +10,7 @@ import { join } from 'node:path';
 let minted: { cloudJwt: string } | null = null;
 let mintImpl: (() => Promise<{ cloudJwt: string } | null>) | null = null;
 let authEpoch = 0;
+const epochRoot = join(tmpdir(), 'botmux-adopt-local-cli-auth-epoch');
 const trackRenewal = vi.fn();
 vi.mock('../src/utils/user-token.js', () => ({
   // im/lark/client.ts imports this (attachment download); bun rejects a mock
@@ -36,6 +37,8 @@ vi.mock('../src/services/cli-auth-epoch.js', () => ({
   cliAuthEpochChangedAt: () => Number.NEGATIVE_INFINITY,
   withCliAuthEpochLock: (_key: string, fn: (epoch: number) => unknown) => fn(authEpoch),
   stampCliAuthEpoch: () => undefined,
+  CLI_AUTH_EPOCH_ROOT: epochRoot,
+  captureCliAuthEpochFile: (key: string) => ({ path: join(epochRoot, key), epoch: authEpoch }),
 }));
 vi.mock('../src/core/bytedcli-identity-renewal.js', () => ({
   trackBytedcliIdentityRenewal: (...args: unknown[]) => trackRenewal(...args),
@@ -285,5 +288,32 @@ describe('adoptLocalBytedcliAuthorization', () => {
     expect(await pending).toBe('superseded');
     expect(current()).toContain('[reason=provider_unavailable]');
     expect(current()).not.toContain('should-not-write');
+  });
+
+  it('auto source falls back to local for a hosted bot whose own platform is unbound while primary is bound (#5323)', async () => {
+    const PRIMARY = 'https://platform-primary.example.test';
+    const HOSTED = 'https://platform-hosted.example.test';
+    // Primary A is bound; the executing hosted bot's platform B has no binding.
+    __setPlatformCredentialDepsForTest({
+      readBinding: (platformUrl?: string) => (
+        platformUrl === undefined
+          ? { platformUrl: PRIMARY, machineToken: 'mt-a', machineId: 'm-primary' }
+          : null
+      ),
+    });
+    const hostedAutoConfig = {
+      larkAppId: 'cli_bot', larkAppSecret: 'secret', brand: 'feishu' as const,
+      larkTransport: { mode: 'hosted', platformUrl: HOSTED },
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['bytedcli'], credentialSource: 'auto' }) ?? undefined,
+    } as any;
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli', mode: 'denied', turnId: TURN, openId: ALICE,
+      message: 'botmux: unavailable\n[reason=provider_unavailable]',
+    } as any, 'proven');
+    minted = { cloudJwt: 'hosted-auto-local-jwt' };
+
+    // The admission gate must evaluate the bot's own platform B, not primary A.
+    expect(await adopt({ botConfig: hostedAutoConfig })).toBe('adopted');
+    expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='hosted-auto-local-jwt'");
   });
 });

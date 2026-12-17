@@ -5,20 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-
-const mocks = vi.hoisted(() => ({
-  forkWorker: vi.fn(() => true),
-  sendWorkerInput: vi.fn(() => true),
-  getIdentity: vi.fn(),
-  createSession: vi.fn(),
-  closeSession: vi.fn(),
-  updateSession: vi.fn(),
-  isTeamBot: vi.fn(() => false),
-  secretPaths: [] as string[],
-  assistantSpawn: { kind: 'off' } as { kind: 'off' } | { kind: 'unclaimed' } | { kind: 'owner'; openId: string; workDir: string },
-  multiUserGroupsOff: false,
-  soloGroupAdmission: vi.fn(async (): Promise<{ ok: boolean; reason?: string }> => ({ ok: true })),
-}));
+import { mocks } from './helpers/card-click-turn-bind-mocks.js';
 vi.mock('../src/core/assistant-spawn.js', () => ({
   resolveAssistantSpawn: () => mocks.assistantSpawn,
   assistantMultiUserGroupsOff: () => mocks.multiUserGroupsOff,
@@ -558,6 +545,74 @@ describe('card click turn binder', () => {
     expect(ds.session.lastCallerOpenId).toBe('ou_previous');
     expect(ds.session.quoteTargetSenderOpenId).toBeUndefined();
     expect(ds.session.replyTargets).toBeUndefined();
+  });
+
+  it('consumes a selected card opening only after the cold fork accepts it', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'card-click-bind-'));
+    dirs.push(dataDir);
+    const ds = session({ worker: null, hasHistory: false });
+    ds.session.initialUserTurnPending = true;
+    const binder = createCardClickTurnBinder({
+      activeSessions: new Map([['oc_chat::cli_app', ds]]),
+      dataDir: () => dataDir,
+      noteTurnReceived: async () => undefined,
+      beginNewTurn: () => undefined,
+      trustedCallerForInboundTurn: async (_app, openId) => ({
+        requestUserOpenId: openId, requestLarkAppId: 'cli_app', senderType: 'user' as const,
+      }),
+    });
+    const issued = issueCardClickTurn({
+      secret: 'secret', larkAppId: 'cli_app', prompt: 'first card task', chatId: 'oc_chat', now: Date.now(), nonce: 'nonce-selected-cold-opening',
+    });
+    if (!issued.ok) throw new Error(issued.error);
+    const accepted = await binder.accept({
+      larkAppId: 'cli_app', operatorOpenId: 'ou_clicker', payload: issued.payload, sig: issued.sig,
+    });
+    expect(accepted.ok).toBe(true);
+    if (!accepted.ok) return;
+
+    mocks.forkWorker.mockReturnValueOnce(false);
+    expect(await accepted.run()).toEqual({ ok: false, reason: 'delivery_failed' });
+    expect(ds.session.initialUserTurnPending).toBe(true);
+    expect(mocks.forkWorker.mock.calls[0]?.[1]).toEqual({ content: 'opening' });
+
+    expect(await accepted.run()).toEqual({ ok: true, turnId: expect.any(String) });
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
+    expect(mocks.forkWorker.mock.calls[1]?.[1]).toEqual({ content: 'opening' });
+  });
+
+  it('opens a live empty-started card turn and returns the marker when refused', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'card-click-bind-'));
+    dirs.push(dataDir);
+    const ds = session({ hasHistory: false });
+    ds.session.initialUserTurnPending = true;
+    const binder = createCardClickTurnBinder({
+      activeSessions: new Map([['oc_chat::cli_app', ds]]),
+      dataDir: () => dataDir,
+      noteTurnReceived: async () => undefined,
+      beginNewTurn: () => undefined,
+      trustedCallerForInboundTurn: async (_app, openId) => ({
+        requestUserOpenId: openId, requestLarkAppId: 'cli_app', senderType: 'user' as const,
+      }),
+    });
+    const issued = issueCardClickTurn({
+      secret: 'secret', larkAppId: 'cli_app', prompt: 'live card opening', chatId: 'oc_chat', now: Date.now(), nonce: 'nonce-selected-live-opening',
+    });
+    if (!issued.ok) throw new Error(issued.error);
+    const accepted = await binder.accept({
+      larkAppId: 'cli_app', operatorOpenId: 'ou_clicker', payload: issued.payload, sig: issued.sig,
+    });
+    expect(accepted.ok).toBe(true);
+    if (!accepted.ok) return;
+
+    mocks.sendWorkerInput.mockReturnValueOnce(false);
+    expect(await accepted.run()).toEqual({ ok: false, reason: 'delivery_failed' });
+    expect(ds.session.initialUserTurnPending).toBe(true);
+    expect(mocks.sendWorkerInput.mock.calls[0]?.[1]).toEqual({ content: 'opening' });
+
+    expect(await accepted.run()).toEqual({ ok: true, turnId: expect.any(String) });
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
+    expect(mocks.sendWorkerInput.mock.calls[1]?.[1]).toEqual({ content: 'opening' });
   });
 
   it('refuses a principal-lane session without consuming the button or writing a turn', async () => {

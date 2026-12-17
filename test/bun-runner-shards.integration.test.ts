@@ -206,6 +206,22 @@ test(${JSON.stringify(label)}, async () => {
     expect(result.output).not.toContain('unrequested failure');
   });
 
+  it('uses recorded durations to split medium-weight files into separate real batches', async () => {
+    const dir = fixture({
+      'test/a.test.ts': passing,
+      'test/b.test.ts': passing,
+      'test/c.test.ts': passing,
+      'test/bun-shard-timings.json': JSON.stringify({
+        perFileOverhead: 0,
+        files: { 'test/a.test.ts': 6, 'test/b.test.ts': 6, 'test/c.test.ts': 6 },
+      }),
+    });
+    const result = await launch(dir, []).completed;
+    expect(result.code, result.output).toBe(0);
+    expect(result.output).toContain('3 batchable in 3 batch(es) of <=50, 0 isolated');
+    expect(result.output).toContain('3/3 files green');
+  });
+
   it('keeps completed-file timings after cancellation and leaves the report incomplete', async () => {
     const dir = fixture({
       'test/a.test.ts': passing,
@@ -233,11 +249,38 @@ test(${JSON.stringify(label)}, async () => {
   });
 
   it('checkpoints each completed retry before cancellation finishes a failed batch fallback', async () => {
+    // Bun does not execute explicit argv files in argv order: it enumerates the
+    // directory (getdents/readdir), whose order is ext4 dir_index hash order and
+    // varies with the filesystem seed. On a freshly formatted runner disk z can
+    // run FIRST inside the initial shared batch; the old "clean env => hang" gate
+    // then slept 30s in the batch itself and hit this deadline before any isolated
+    // retry existed (#5278, reproduced deterministically on such a disk). z thus
+    // tells its two lives apart with a marker in the fixture root: its first run
+    // is always the initial batch (write the marker, pass immediately), and the
+    // second run is the sorted a -> b -> z isolated retry (marker present plus a
+    // fresh clean process env => hang). a/b still make the batch red via shared
+    // env pollution: whichever runs second observes polluted-* and fails, while
+    // each alone sees a clean env in its own isolated retry.
     const dir = fixture({
       'test/helpers/state.ts': 'export const setValue = next => { process.env.BUN_BATCH_RETRY_FIXTURE = next; }; export const getValue = () => process.env.BUN_BATCH_RETRY_FIXTURE ?? "clean";',
       'test/a.test.ts': `import { test, expect } from 'bun:test'; import { getValue, setValue } from './helpers/state'; test('passes alone and pollutes the next file', () => { expect(getValue()).toBe('clean'); setValue('polluted-a'); });`,
       'test/b.test.ts': `import { test, expect } from 'bun:test'; import { getValue, setValue } from './helpers/state'; test('passes alone and pollutes the next file', () => { expect(getValue()).toBe('clean'); setValue('polluted-b'); });`,
-      'test/z.test.ts': `import { test, expect } from 'bun:test'; import { getValue } from './helpers/state'; test('hangs only in its clean isolated retry', async () => { if (getValue() === 'clean') await new Promise(r => setTimeout(r, 30000)); expect(1).toBe(1); });`,
+      'test/z.test.ts': `import { test, expect } from 'bun:test';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { getValue } from './helpers/state';
+// The first z run is always the shared initial batch (the selector only reads
+// source text and never executes this file); the run after the marker exists is
+// the one-file isolated retry after the batch failed.
+const marker = join(import.meta.dir, '..', 'z-batch-seen');
+test('hangs only in its clean isolated retry', async () => {
+  if (!existsSync(marker)) {
+    writeFileSync(marker, 'batch');
+    return;
+  }
+  if (getValue() === 'clean') await new Promise(r => setTimeout(r, 30000));
+  expect(1).toBe(1);
+});`,
     });
     const output = join(dir, 'bun-shard-1.json');
     const running = launch(dir, [`--timings-output=${output}`]);
@@ -333,5 +376,113 @@ test(${JSON.stringify(label)}, async () => {
     expect(report.complete).toBe(false);
     expect(report.files).toEqual([]);
     expect(() => mergeBunShardReports([report], 1)).toThrow(/incomplete/);
+  });
+
+  it('runs a serial-after file once after parallel groups, across selection modes', async () => {
+    const normal = (name: string) => `import { test } from 'bun:test';
+test('${name}', async () => {
+  await new Promise(resolve => setTimeout(resolve, ${name === 'a' ? 100 : 2000}));
+});`;
+    const serial = `import { test } from 'bun:test';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+test('serial', () => {
+  const run = process.env.FIXTURE_RUN_ID ?? 'full';
+  const countPath = join(process.env.FIXTURE_DIR!, run + '-serial.count');
+  const count = existsSync(countPath) ? Number(readFileSync(countPath, 'utf8')) : 0;
+  writeFileSync(countPath, String(count + 1));
+});`;
+    const dir = fixture({
+      'test/a.integration.test.ts': normal('a'),
+      'test/b.integration.test.ts': normal('b'),
+      'test/z.integration.test.ts': serial,
+    });
+    const serialEnv = { BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: 'test/z.integration.test.ts', FIXTURE_DIR: dir };
+    const fullOutput = join(dir, 'full.json');
+    const full = await launch(dir, [`--timings-output=${fullOutput}`], 'run-bun-tests.mjs', {
+      ...serialEnv, FIXTURE_RUN_ID: 'full',
+    }).completed;
+    expect(full.code, full.output).toBe(0);
+    expect(readFileSync(join(dir, 'full-serial.count'), 'utf8')).toBe('1');
+    const fullReport = JSON.parse(readFileSync(fullOutput, 'utf8'));
+    expect(fullReport.plannedCount).toBe(3);
+    expect(fullReport.complete).toBe(true);
+    expect(fullReport.files.map((file: { file: string }) => file.file).sort()).toEqual([
+      'test/a.integration.test.ts', 'test/b.integration.test.ts', 'test/z.integration.test.ts',
+    ]);
+    expect(fullReport.files.at(-1).file).toBe('test/z.integration.test.ts');
+    expect(fullReport.files.every((file: { seconds: number; ok: boolean }) => file.ok && file.seconds > 0)).toBe(true);
+
+    const targets = join(dir, 'targets.txt');
+    writeFileSync(targets, 'test/a.integration.test.ts\n');
+    const targeted = await launch(dir, [`--files-from=${targets}`], 'run-bun-tests.mjs', {
+      ...serialEnv, FIXTURE_RUN_ID: 'targeted',
+    }).completed;
+    expect(targeted.code, targeted.output).toBe(0);
+    expect(existsSync(join(dir, 'targeted-serial.count'))).toBe(false);
+
+    const shardFiles: string[] = [];
+    for (const index of [1, 2]) {
+      const output = join(dir, `shard-${index}.json`);
+      const result = await launch(dir, [`--shard=${index}/2`, `--timings-output=${output}`], 'run-bun-tests.mjs', {
+        ...serialEnv, FIXTURE_RUN_ID: `shard-${index}`,
+      }).completed;
+      expect(result.code, result.output).toBe(0);
+      const report = JSON.parse(readFileSync(output, 'utf8'));
+      expect(report.complete).toBe(true);
+      shardFiles.push(...report.files.map((file: { file: string }) => file.file));
+    }
+    expect(shardFiles.sort()).toEqual([
+      'test/a.integration.test.ts', 'test/b.integration.test.ts', 'test/z.integration.test.ts',
+    ]);
+    const serialRuns = [1, 2].reduce((total, index) => {
+      const path = join(dir, `shard-${index}-serial.count`);
+      return total + (existsSync(path) ? Number(readFileSync(path, 'utf8')) : 0);
+    }, 0);
+    expect(serialRuns).toBe(1);
+  });
+
+  it('runs the deployment-continuation readiness suite after parallel files by default', async () => {
+    const marker = (name: string, waitMs = 0) => `import { test } from 'bun:test';
+import { writeFileSync } from 'node:fs';
+test('${name}', async () => {
+  const events = process.env.FIXTURE_DIR! + '/events';
+  writeFileSync(events, '${name}:start\\n', { flag: 'a' });
+  if (${waitMs}) await new Promise(resolve => setTimeout(resolve, ${waitMs}));
+  writeFileSync(events, '${name}:end\\n', { flag: 'a' });
+});`;
+    const dir = fixture({
+      'test/a.integration.test.ts': marker('parallel', 300),
+      'test/worker-deployment-continuation.integration.test.ts': marker('deployment'),
+    });
+    const output = join(dir, 'deployment.json');
+    const result = await launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', { FIXTURE_DIR: dir }).completed;
+    expect(result.code, result.output).toBe(0);
+    const events = readFileSync(join(dir, 'events'), 'utf8').trim().split('\n');
+    expect(events.indexOf('deployment:start')).toBeGreaterThan(events.indexOf('parallel:end'));
+    const report = JSON.parse(readFileSync(output, 'utf8'));
+    expect(report.complete).toBe(true);
+    expect(report.files.at(-1).file).toBe('test/worker-deployment-continuation.integration.test.ts');
+  });
+
+  it('keeps serial-after failure output, exit status, and complete timings in the shared ledger', async () => {
+    const dir = fixture({
+      'test/a.integration.test.ts': passing,
+      'test/z.integration.test.ts': `import { test } from 'bun:test'; test('serial fails', () => { throw new Error('serial failure'); });`,
+    });
+    const output = join(dir, 'failed.json');
+    const result = await launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', {
+      BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: 'test/z.integration.test.ts',
+    }).completed;
+    expect(result.code, result.output).toBe(1);
+    expect(result.output).toContain('Failing files:');
+    expect(result.output).toContain('test/z.integration.test.ts');
+    const report = JSON.parse(readFileSync(output, 'utf8'));
+    expect(report.complete).toBe(true);
+    expect(report.plannedCount).toBe(2);
+    expect(report.files).toHaveLength(2);
+    expect(report.files.find((file: { file: string }) => file.file === 'test/a.integration.test.ts')).toMatchObject({ ok: true });
+    expect(report.files.find((file: { file: string }) => file.file === 'test/z.integration.test.ts')).toMatchObject({ ok: false });
+    expect(report.files.every((file: { seconds: number }) => file.seconds > 0)).toBe(true);
   });
 });

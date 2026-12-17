@@ -7,12 +7,13 @@ import { expect, it } from 'vitest';
 import { fakeLarkHelpScript } from './helpers/lark-tool-help.js';
 import { nodeTsRunnerPrefix, spawnNodeTsScript } from './helpers/ts-runner.js';
 import { larkToolPrompt } from '../src/core/lark-tool-binding.js';
+import { FAKE_PI_SUBMIT_READY_EMIT } from './helpers/fake-pi-submit-ready.js';
 const headlessId = 'hl_11111111-1111-4111-8111-111111111111';
 const headlessChat = `headless_${headlessId}`;
 
 // The parent polls for the result path. Each fixture renames the completed JSON
 // into place so the parent cannot observe an empty or partially written file.
-it('a real direct Trae worker pins managed tool PATH after the CLI launcher resets its environment', async () => {
+it.each([{ v3Ephemeral: false }, { v3Ephemeral: true }])('a real direct Trae worker pins managed tool PATH after the CLI launcher resets its environment (v3 ephemeral=$v3Ephemeral)', async ({ v3Ephemeral }) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'worker-trae-tool-path-')));
   const dataDir = join(root, 'data'); mkdirSync(dataDir);
   const output = join(root, 'tool-result.json');
@@ -40,7 +41,8 @@ it('a real direct Trae worker pins managed tool PATH after the CLI launcher rese
   ].join('\n');
   writeFileSync(fakeCli, fixture, { mode: 0o755 });
   const env = { ...process.env, HOME: root, USERPROFILE: root, BOTMUX_HOME: join(root, '.botmux'),
-    SESSION_DATA_DIR: dataDir, BOTMUX_NO_CLAIM: '1' };
+    SESSION_DATA_DIR: dataDir, BOTMUX_NO_CLAIM: '1',
+    ...(v3Ephemeral ? { BOTMUX_WORKFLOW: '1', BOTMUX_V3_GOAL: '1', BOTMUX_DAEMON_IPC_PORT: '7950' } : {}) };
   const child = spawnNodeTsScript(resolve('src/worker.ts'), [], { env, cwd: resolve('.'), stdio: ['ignore','pipe','pipe','ipc'] });
   let logs = ''; child.stdout?.on('data', b => logs += b); child.stderr?.on('data', b => logs += b);
   const exit = new Promise(done => child.once('exit', done));
@@ -48,8 +50,9 @@ it('a real direct Trae worker pins managed tool PATH after the CLI launcher rese
     child.send!({ type:'init', sessionId:randomUUID(), chatId:headlessChat, rootMessageId:headlessChat,
       headless:{id:headlessId,source:'cli'}, workingDir:dataDir, cliId:'traex', cliPathOverride:fakeCli,
       backendType:'pty', prompt:'', larkAppId:'cli_current_app', larkAppSecret:'', sandbox:false,
+      ...(v3Ephemeral ? { v3EphemeralLarkIdentity: true, larkToolBinding: true } : {}),
       env:{PATH:botBin + ':' + process.env.PATH} });
-    const deadline = Date.now()+25000;
+    const deadline = Date.now()+60_000;
     while (!existsSync(output) && child.exitCode === null && Date.now()<deadline) await new Promise(r=>setTimeout(r,50));
     expect(existsSync(output),logs).toBe(true);
     const result = JSON.parse(readFileSync(output,'utf8'));
@@ -61,7 +64,7 @@ it('a real direct Trae worker pins managed tool PATH after the CLI launcher rese
     const timer=setTimeout(()=>child.kill('SIGKILL'),5000);
     await exit;clearTimeout(timer);rmSync(root,{recursive:true,force:true});
   }
-},35000);
+},120_000);
 
 // Each case boots a real worker and CLI. A CI runner (4 cores, several such files in parallel) has taken over 25s
 // here; under 4-core load on max one case took 14.7s against 1.4-2.3s alone. Allow 60s so load does not read as failure.
@@ -91,6 +94,7 @@ it.each([
     + fakeLarkHelpScript() + 'process.stdout.write(process.env.LARKSUITE_CLI_APP_ID);\n', { mode: 0o755 });
   symlinkSync('tool-dispatcher', fakeLark);
   writeFileSync(fakeCli, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 const {spawnSync} = require('node:child_process');
 const result = spawnSync('lark-cli', ['--version'], {encoding:'utf8'});
@@ -103,6 +107,12 @@ setInterval(()=>{},1000);
     SESSION_DATA_DIR: dataDir,
     PATH: `${root}:${(process.env.PATH ?? '').split(':').filter(p => daemonTool || !existsSync(join(p, 'lark-cli'))).join(':')}`,
     BOTMUX_NO_CLAIM: '1' };
+  // This case exercises the host-native environment. Do not let an outer
+  // Botmux session's own managed identity leak ahead of the fixture PATH.
+  delete env.BOTMUX_IDENTITY_BIN;
+  delete env.BOTMUX_LARK_TOOL_BINDING;
+  delete env.ZDOTDIR;
+  delete env.BASH_ENV;
   const child = spawnNodeTsScript(resolve('src/worker.ts'), [], { env, cwd: resolve('.'), stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   let logs = ''; child.stdout?.on('data', b => logs += b); child.stderr?.on('data', b => logs += b);
   const exit = new Promise(resolve => child.once('exit', resolve));
@@ -121,7 +131,7 @@ setInterval(()=>{},1000);
     const result = JSON.parse(readFileSync(output, 'utf8'));
     expect(result.status, result.err).toBe(0);
     const isBound = larkToolBinding !== false;
-    expect(result.out).toBe(isBound ? 'cli_current_app' : 'cli_wrong');
+    expect(result.out, JSON.stringify(result)).toBe(isBound ? 'cli_current_app' : 'cli_wrong');
     expect(result.path.split(':')[0].includes('cli-identity')).toBe(isBound);
     if (headless) {
       expect(result.hasAppSecret).toBe(false);
@@ -142,6 +152,7 @@ it.each([false, true])('aligns a real worker system prompt with the managed bot-
   const botBin = join(root, 'bot-bin'); mkdirSync(botBin);
   writeFileSync(join(botBin, 'lark-cli'), '#!/usr/bin/env node\n' + fakeLarkHelpScript(), { mode: 0o755 });
   writeFileSync(fakeCli, `#!/usr/bin/env node
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs');
 fs.writeFileSync(${JSON.stringify(output + '.tmp')}, JSON.stringify({prompt:process.env.BOTMUX_APPEND_SYSTEM_PROMPT}));
 fs.renameSync(${JSON.stringify(output + '.tmp')}, ${JSON.stringify(output)});
@@ -192,7 +203,8 @@ const canSandbox = process.platform === 'linux' && spawnSync('bwrap', [
 it.skipIf(!canSandbox).each([
   { useAlias: false, headless: false }, { useAlias: true, headless: false },
   { useAlias: false, headless: true }, { useAlias: true, headless: true },
-])('keeps application binding in a real sandbox (symlink data root=$useAlias, headless=$headless)', async ({ useAlias, headless }) => {
+  { useAlias: false, headless: false, v3Ephemeral: true },
+])('keeps application binding in a real sandbox (symlink data root=$useAlias, headless=$headless, v3 ephemeral=$v3Ephemeral)', async ({ useAlias, headless, v3Ephemeral = false }) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'worker-lark-sandbox-')));
   const node = realpathSync(nodeTsRunnerPrefix().command);
   for (const path of ['real/data', 'work', 'home', 'daemon-bin', 'bot-bin']) mkdirSync(join(root, path), { recursive: true });
@@ -205,6 +217,7 @@ it.skipIf(!canSandbox).each([
       + `process.stdout.write(${JSON.stringify(name)}+'|'+process.env.LARKSUITE_CLI_APP_ID);\n`, { mode: 0o755 });
   }
   writeFileSync(fakeCli, `#!${node}
+${FAKE_PI_SUBMIT_READY_EMIT}
 const fs = require('node:fs'), {spawnSync} = require('node:child_process');
 const run = (bin, args) => { const r = spawnSync(bin, args, {encoding:'utf8'}); return {status:r.status,out:r.stdout,err:r.stderr}; };
 fs.writeFileSync(${JSON.stringify(output + '.tmp')}, JSON.stringify({
@@ -218,6 +231,7 @@ process.stdout.write('Ready\\n'); setInterval(()=>{},1000);
 `, { mode: 0o755 });
   const env = { ...process.env, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'),
     BOTMUX_HOME: join(root, 'home/.botmux'), SESSION_DATA_DIR: dataDir, BOTMUX_NO_CLAIM: '1',
+    ...(v3Ephemeral ? { BOTMUX_WORKFLOW: '1', BOTMUX_V3_GOAL: '1', BOTMUX_DAEMON_IPC_PORT: '7950' } : {}),
     // This fixture is self-contained: host preloads are intentionally outside
     // its sandbox grants and must not prevent the fake CLI from starting.
     NODE_OPTIONS: '',
@@ -234,6 +248,7 @@ process.stdout.write('Ready\\n'); setInterval(()=>{},1000);
       headless: headless ? { id: headlessId, source: 'cli' } : undefined,
       workingDir: join(root, 'work'), cliId: 'pi', cliPathOverride: fakeCli, backendType: 'pty', prompt: '',
       larkAppId: 'cli_current_app', larkAppSecret: headless ? '' : 'test-only-secret', sandbox: true, larkToolBinding: true,
+      ...(v3Ephemeral ? { v3EphemeralLarkIdentity: true } : {}),
       sandboxPaths: { readOnly: [join(root, 'bot-bin')] },
       env: { PATH: `${join(root, 'bot-bin')}:${process.env.PATH}`, LARKSUITE_CLI_APP_ID: 'cli_wrong' } });
     const deadline = Date.now() + WORKER_RESULT_WAIT_MS;

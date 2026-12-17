@@ -14,6 +14,9 @@ const statuses = new Map<string, { code: number; stdout?: string }>();
 const spawned: string[][] = [];
 
 vi.mock('node:child_process', () => ({
+  // The lark transport graph now pulls in git-worktree, which promisifies
+  // execFile at module top level; the auth paths under test only use spawn.
+  execFile: vi.fn(),
   spawn: vi.fn((_cmd: string, args: string[], opts: { env?: Record<string, string> }) => {
     spawned.push(args);
     const reply = statuses.get(opts?.env?.HOME ?? '') ?? { code: 0, stdout: '{"status":"success","data":{"authenticated":false}}\n' };
@@ -49,7 +52,6 @@ let setLarkRoot: (root: string | null) => void;
 beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), 'botmux-tua-status-'));
   vi.stubEnv('HOME', root);
-  vi.resetModules();
   ({ queryTriggerUserAuthStatus } = await import('../src/services/trigger-user-auth-status.js'));
   ({ bytedcliHomeFor } = await import('../src/services/bytedcli-auth.js'));
   const lark = await import('../src/services/lark-cli-auth.js');

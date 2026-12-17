@@ -18,9 +18,12 @@ export interface SettingsSection {
  * settings 页新增区块 / 字段时同步这里（单测校验 key 都有译文）。
  */
 export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
-  { id: 'settings-access', module: 'settings.moduleGeneral', section: 'settings.sectionAccess', fields: ['settings.publicReadOnly', 'settings.remoteAccess', 'settings.oauthRedirectBase'] },
+  { id: 'settings-access', module: 'settings.moduleGeneral', section: 'settings.sectionAccess', fields: ['settings.publicReadOnly', 'settings.trustLocalPeer', 'settings.remoteAccess', 'settings.oauthRedirectBase'] },
+  { id: 'settings-lark-openapi', module: 'settings.moduleGeneral', section: 'settings.sectionLarkOpenApi', fields: ['settings.feishuOpenApiBaseUrl', 'settings.larkOpenApiBaseUrl'] },
+  { id: 'settings-sessions', module: 'settings.moduleGeneral', section: 'settings.sectionSessions', fields: ['settings.sessionTitleMode'] },
   { id: 'settings-cards', module: 'settings.moduleGeneral', section: 'settings.sectionCards', fields: ['settings.modelQueueNotify', 'settings.cardBrandLabel', 'settings.openTerminalInFeishu', 'settings.taskProgressInCard', 'settings.taskProgressMinSteps', 'settings.stuckCardInitiatorKeys', 'settings.enableLocalCliOpen', 'settings.localCliOpenMode'] },
   { id: 'settings-group-creation', module: 'settings.moduleGeneral', section: 'settings.sectionGroupCreation', fields: ['settings.groupNamePrefix', 'settings.groupOwnerNotice'] },
+  { id: 'settings-bot-to-bot', module: 'settings.moduleGeneral', section: 'settings.sectionBotToBot', fields: ['settings.botToBotSerialInput', 'settings.botLoopBreaker', 'settings.botLoopBreakerLimit'] },
   {
     id: 'settings-experimental',
     module: 'settings.moduleGeneral',
@@ -60,9 +63,18 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   },
   { id: 'settings-repo-picker', module: 'settings.moduleGeneral', section: 'settings.sectionRepoPicker', fields: ['settings.repoPickerMode'] },
   { id: 'settings-worktree', module: 'settings.moduleGeneral', section: 'settings.sectionWorktree', fields: ['settings.worktreeRoot'] },
+  { id: 'settings-session-temp', module: 'settings.moduleGeneral', section: 'settings.sectionSessionTemp', fields: ['settings.sessionTmpRoot', 'settings.sessionTmpIdleMaxDays'] },
   { id: 'settings-schedule', module: 'settings.moduleGeneral', section: 'settings.sectionSchedule', fields: ['settings.scheduleTimeZone', 'settings.sessionCleanupEnable', 'settings.sessionCleanupArchiveCodex'] },
   { id: 'settings-prompt-cache', module: 'settings.moduleGeneral', section: 'settings.sectionPromptCache', fields: ['promptCache.ttl', 'promptCache.keepalive'] },
   { id: 'settings-provider-recovery', module: 'settings.moduleGeneral', section: 'settings.sectionProviderRecovery', fields: ['providerRecovery.enabled', 'providerRecovery.maxWaitMinutes'] },
+  { id: 'settings-execution-concurrency', module: 'settings.moduleGeneral', section: 'settings.sectionExecutionConcurrency', fields: [
+    'executionConcurrency.enabled', 'executionConcurrency.defaultPerInitiator', 'executionConcurrency.totalPerBot',
+    'executionConcurrency.perInitiator', 'executionConcurrency.maxQueuedSessions', 'executionConcurrency.maxWaitMs',
+    'executionConcurrency.maxInputsPerSession', 'executionConcurrency.maxInputBytes', 'executionConcurrency.exemptScheduledPerCreator',
+  ] },
+  { id: 'settings-compiled-wiki', module: 'settings.moduleGeneral', section: 'settings.sectionCompiledWiki', fields: [
+    'settings.compiledWikiRoot', 'settings.compiledWikiMaxLines', 'settings.compiledWikiMaxBytes',
+  ] },
   // 表格型区块在「通用设置」的瀑布流之后单独占满一行，所以排在通用设置最后。
   { id: 'settings-session-env', module: 'settings.moduleGeneral', section: 'sessionEnv.sectionTitle', fields: ['sessionEnv.tmuxTitle'] },
   { id: 'settings-api-tokens', module: 'settings.moduleGeneral', section: 'apiTokens.sectionTitle', fields: [] },

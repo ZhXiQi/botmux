@@ -1,5 +1,5 @@
 import { getBot, getBotClient } from '../bot-registry.js';
-import { larkHosts, normalizeBrand } from '../im/lark/lark-hosts.js';
+import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { readManagedOriginScopedCapability } from '../core/managed-origin-capability.js';
 import {
   hasExplicitProtectedResultReadIntent,
@@ -32,12 +32,14 @@ export interface ProtectedSessionToolReadAuthority {
   capability: string;
 }
 
+/** Hosted panes have no direct Lark credential, so every local sandbox relay
+ * must serve their history/quoted reads, including ordinary unprotected turns. */
 export function protectedSessionToolRelayOptions(cfg: {
-  chatId: string; sandboxWithholdBotSecret?: boolean; protectedResults?: boolean;
+  chatId: string; larkHosted?: boolean; sandboxWithholdBotSecret?: boolean; protectedResults?: boolean;
 }, readAuthority?: (origin: { capability: string; turnId: string; dispatchAttempt?: number }) =>
   Promise<ProtectedSessionToolReadAuthority | undefined>) {
   const protectedRead = cfg.protectedResults === true ? readAuthority : undefined;
-  return cfg.sandboxWithholdBotSecret === true || cfg.protectedResults === true ? {
+  return cfg.larkHosted === true || cfg.sandboxWithholdBotSecret === true || cfg.protectedResults === true ? {
     sessionToolChatId: cfg.chatId,
     sessionToolProtectedResults: cfg.protectedResults === true,
     ...(protectedRead ? { sessionToolReadAuthority: protectedRead } : {}),
@@ -106,7 +108,7 @@ export async function runProtectedHostSessionToolRead<T>(input: {
   const canonicalReadTypes = new Map<string, 'docx' | 'bitable'>();
   const api = async (path: string): Promise<any> => {
     if (!current()) throw new Error('protected_result_stale_read_authority');
-    const response = await fetch(`${larkHosts(normalizeBrand(bot.brand)).openApi}/open-apis/${path}`, {
+    const response = await fetch(`${larkHosts(normalizeBrand(bot.brand), bot.openApiBaseUrl).openApi}/open-apis/${path}`, {
       headers: { authorization: `Bearer ${credential}` }, redirect: 'error', signal: AbortSignal.timeout(10_000),
     });
     return boundedJson(response, current);

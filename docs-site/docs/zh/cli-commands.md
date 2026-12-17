@@ -292,7 +292,7 @@ botmux autostart status   # 查看状态
 
 | 系统 | 实现方式 |
 |------|------|
-| macOS | `~/Library/LaunchAgents/com.botmux.daemon.plist`（launchd） |
+| macOS | `~/Library/LaunchAgents/com.botmux.daemon.plist`（launchd），另加崩溃守护 `com.botmux.watchdog.plist` |
 | Linux | `~/.config/systemd/user/botmux.service`（用户级 systemd），另加崩溃守护 `botmux-watchdog.timer` |
 | Windows | 当前用户的计划任务；没有权限注册时改用「启动」文件夹 |
 
@@ -301,7 +301,9 @@ botmux autostart status   # 查看状态
 - **Linux 服务器登出后服务会停**。想一直跑，执行一次 `sudo loginctl enable-linger <用户名>`。
 - 启动项里记录的是当前 Node（或单文件二进制）路径。用 nvm / fnm 换了 Node 版本后，再跑一次 `enable` 即可；`start` / `restart` 也会自动检测并刷新。
 - `enable` / `disable` **只管开机自启，不会启停正在运行的 daemon**。
-- Linux 上 `enable` 会同时启用 `botmux-watchdog.timer`：每 30 秒检查一次，daemon 意外挂掉时自动拉起；`disable` 会一并关掉它。你主动执行 `botmux stop` 后守护不会把它拉回来，下次 `start` / `restart` 恢复正常守护。`botmux autostart status` 能看到守护是否启用。
+- `enable` 会同时启用崩溃守护：Linux 是 `botmux-watchdog.timer`，macOS 是 `com.botmux.watchdog.plist`，两者都每 30 秒执行一次 `botmux __watchdog`——fleet 健康时 no-op，daemon 意外退出或被外部强杀时自动拉起；`disable` 会一并卸载并删除守护。你主动执行 `botmux stop` 后守护不会把它拉回来（停止标记 `watchdog-stopped` 会被保留），下次 `start` / `restart` 清除标记后恢复守护。`botmux autostart status` 能看到守护的文件与加载状态。
+- 老版本 macOS 只装了 `com.botmux.daemon.plist`、没有守护 plist：升级后首次 `botmux start` / `botmux restart` 会自动补装并加载 `com.botmux.watchdog.plist`，无需重新 `enable`。
+- macOS 上建议在**普通终端**（而非 AI/CLI agent 会话内部）执行 `botmux autostart enable`，或在普通终端里跑一次 `botmux start` / `botmux restart` 来触发自动补装。从 agent 会话里 `launchctl bootstrap`（包括升级后首次 start/restart 的 refresh 自动加载）时，macOS 后台任务管理可能把该守护归属到发起会话的 App，强退那个 App 时守护可能一并被带走；注销重新登录后 launchd 会按登录项正常加载它。
 
 ## 会话内命令（给 AI 用）
 
@@ -316,12 +318,18 @@ botmux autostart status   # 查看状态
 | `botmux card stream open/write/finish ...` | 让一张自定义卡片里的文字以打字机效果流式更新，还可以把 daemon 的运行状态绑到卡片上。完整流程见 `botmux card stream --help` |
 | `botmux ask buttons --options "a,b" "<问题>"` | 把选择题做成按钮卡片发给用户，等对方点选后返回结果。`--multi` 允许多选 |
 | `botmux ask buttons --questions-file <文件>` | 一张卡片里放多道题（选择、文本、数值，可预选），一次提交，返回全部答案 |
-| `botmux ask buttons --answerer <open_id> ...` | 只允许指定的人提交答案（只限制谁能答，不代表业务上的批准） |
+| `botmux ask buttons --answerer <open_id> ...` | 只允许指定的人提交答案（只限制谁能答，不代表业务上的批准）。在话题里打字作答同样只认这个人 |
+| `botmux ask buttons --json ...` | stdout 输出一行 JSON：`selected`、`answers`、`by`、`comment`（在话题里打字作答的原文，可能多行）、`timedOut`，带 `--timeout-default` 时另有 `defaultApplied`。不加 `--json` 时 stdout 只有选项 key，打字作答时为空 |
+| `botmux ask buttons --title <文字> --template <颜色> --body-file <md> ...` | 自定义卡片外壳：标题（≤60 字纯文本，作答后保留，只换颜色）、顶条颜色（blue / wathet / turquoise / green / yellow / orange / red / carmine / violet / purple / indigo / grey）、问题上方的 Markdown 正文（UTF-8，≤8 KiB，其中的 `<at>` 会被去掉，只有 `--mention` 能 @ 人；不能与 `--diff` 同用） |
+| `botmux ask buttons --layout row --options "a,b" ...` | 选项排成底部一排按钮，点一下即提交（自动打开 `--quick`）。只用于单题单选；2–4 个选项、每个标签 ≤12 字，否则仍按竖排显示。不能与 `--multi`、`--questions-file` 同用 |
+| `botmux ask buttons --timeout <秒> --timeout-default <key> ...` | 超时没人答时按这个 key 处理：stdout 照样给出 key，但 JSON 里 `timedOut=true`、`defaultApplied=true`，退出码 125（没设默认时超时仍是 124）。key 必须在 `--options` 里，不能配 `--timeout 0` 或 `--multi`。**调用方必须看 `defaultApplied` 或退出码**，才能区分「本人选的」和「超时按默认」；默认项是「批准 / 发布 / 删除」这类动作时不要用自动超时 |
+| `botmux ask buttons --no-wait --request-id <id> ...` | 只登记卡片就返回；作答、超时（含按默认处理）或失效后，daemon 在原会话续跑，注入的结果带 `defaultApplied`。用相同参数和相同 `--request-id` 再跑一次，会直接拿到已记录的结果；参数（含上面的外壳参数）变了会报 identity conflict |
 | `botmux history [--limit N]` | 读当前会话的消息历史（JSON）。话题里读话题内，普通群读整个群 |
 | `botmux history --scope ambient` | 在话题会话里读话题外的群聊上下文。`--scope` 可选 `session` / `thread` / `chat` / `ambient` |
 | `botmux history --with-card-json` | 给每张卡片附上原始结构化 JSON |
 | `botmux quoted <message_id>` | 读被引用的那一条消息，附件会下载到本地 |
 | `botmux bots list` | 列出当前群里的机器人（含 open_id，供 `--mention` 使用） |
+| `botmux bots list --chat-id <oc_xxx>` | 以当前 bot 身份查询它所在的另一个群；仍要求当前会话有飞书传输身份，open_id 保持当前 app 视角 |
 | `botmux bots list --scope team` | 跨机器发现同团队、已主动公开的机器人（按专长），用来拉群或补人 |
 | `botmux bots invite --chat <chatId> --team <id> --agent <appId>...` | 把同团队的机器人连同各自主人一起拉进已有的群，详见 `botmux bots invite --help` |
 
@@ -410,6 +418,7 @@ botmux create-group --bot reviewer-a --bot reviewer-b --name "PR #123 评审" \
 | 命令 | 用途 | 详见 |
 |------|------|------|
 | `botmux voice` | 配置语音总结与语音识别 | [语音](/voice) |
+| `botmux session-tmp status\|root\|idle-max-days` | 配置会话临时目录及默认关闭的休眠回收阈值 | [全局设置](/global-settings#session-tmp) |
 | `botmux plugin ...` | 创建、安装、启用插件 | [插件](/plugins) |
 | `botmux sandbox-network-policy ...` | 配置 Linux 本地会话的网络访问策略 | [沙盒](/sandbox) |
 | `botmux env-policy get\|set\|unset` | 配置机器人进程继承哪些环境变量 | [bots.json](/bots-json) |

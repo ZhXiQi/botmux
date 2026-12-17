@@ -1,4 +1,5 @@
 import { readFileSync, readlinkSync } from 'node:fs';
+import { OWNER_GUARD } from '../services/constrained-invocation/native-process.js';
 import { basename, dirname, join } from 'node:path';
 
 import { CURRENT_ACTOR_SCHEMA, normalizeActorEmail, type CurrentActorDocument } from '../cli/current-actor.js';
@@ -12,6 +13,8 @@ import { larkToolIdentityEnabled } from './lark-tool-binding.js';
 import { isWebhookCredentialTurn } from './workflow-event-turn.js';
 import type { CliExecutionMode } from './cli-execution-mode.js';
 import { parseScheduledTurnId } from './scheduled-turn-provenance.js';
+import { resolveConfiguredBotOwnerActor } from './bot-actor-owner-actor.js';
+import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import {
   darwinReadLiveProcessBsdInfo,
   darwinReadProcessArgsAndEnv,
@@ -103,13 +106,14 @@ export function snapshotPreDispatchGitProcesses(
   const live = collectProcfsSessionLineageStartTimes(procRoot, [...trustedRootPids], { strict: true });
   if (!live || !roots.every(([pid, start]) => pid === undefined || live.get(pid) === start)) return previous;
   const preexistingProcessIdentities = new Set(origin.preexistingProcessIdentities);
-  const codexCli = (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'codex';
+  const cli = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
   const ordinary = new Set<string>();
   for (const [pid, procStart] of live) {
     if (trustedRootPids.has(pid)) continue;
     const identity = `${pid}:${procStart}`;
     if (previous.has(identity) || (peerBelongsToCurrentTurn({
-      peer: { pid, procStart }, trustedRootPids, procRoot, preexistingProcessIdentities, codexCli,
+      peer: { pid, procStart }, trustedRootPids, procRoot, preexistingProcessIdentities, codexCli: cli === 'codex',
+      onlyLoopsRunner: cli === 'onlyloops' ? attestation.cliPid : undefined,
     }) && readProcStart(pid, procRoot) === procStart)) ordinary.add(identity);
   }
   return ordinary;
@@ -174,17 +178,7 @@ function isNativeCodexToolHost(
 function isNativeCodexProcess(
   pid: number, procRoot: string, trustedRootPids: ReadonlySet<number>,
 ): boolean {
-  let parent: number | undefined;
-  if (usesDarwinLibproc(procRoot)) {
-    parent = darwinReadLiveProcessBsdInfo(pid)?.ppid;
-  } else {
-    try {
-      const fields = procStatFieldsAfterComm(readFileSync(join(procRoot, String(pid), 'stat'), 'utf8'));
-      parent = fields ? Number(fields[1]) : undefined;
-    } catch {
-      return false;
-    }
-  }
+  const parent = processParent(pid, procRoot);
   if (parent === undefined || !trustedRootPids.has(parent)) return false;
   const argv = readProcessArgv(pid, procRoot, false);
   const parentExe = readProcessExePath(parent, procRoot);
@@ -193,6 +187,41 @@ function isNativeCodexProcess(
     && argv[1] !== 'app-server'
     && !!parentExe && basename(parentExe) !== 'codex'
     && !!selfExe && basename(selfExe) === 'codex';
+}
+
+function processParent(pid: number, procRoot: string): number | undefined {
+  let parent: number | undefined;
+  if (usesDarwinLibproc(procRoot)) {
+    parent = darwinReadLiveProcessBsdInfo(pid)?.ppid;
+  } else {
+    try {
+      const fields = procStatFieldsAfterComm(readFileSync(join(procRoot, String(pid), 'stat'), 'utf8'));
+      parent = fields ? Number(fields[1]) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return parent;
+}
+
+/** Only the runner's own guarded ACP child persists across prompts. Match both
+ * edges against the attested launch, including the exact Node executable and
+ * native argv. A background shell or MCP server below ACP is never a host. */
+function onlyLoopsGuardIdentity(
+  pid: number, guard: number, runner: number, root: string, prior: ReadonlySet<string>,
+): string | undefined {
+  const start = readProcStart(guard, root);
+  if (!start || !prior.has(`${guard}:${start}`) || processParent(guard, root) !== runner) return;
+  const launch = readProcessArgv(runner, root, true);
+  const shell = readProcessArgv(guard, root, true);
+  const native = readProcessArgv(pid, root, true);
+  if (!launch || !shell || !native || !launch[3] || !launch[5] || !launch[7]
+    || launch[2] !== '--onlyloops-bin' || launch[4] !== '--sessions-dir' || launch[6] !== '--node-bin'
+    || readProcessExePath(pid, root) !== launch[7]
+    || shell[0] !== '/bin/sh' || shell[1] !== '-c' || shell[2] !== OWNER_GUARD || shell[3] !== 'botmux-model-only'
+    || shell[4] !== launch[3] || shell[5] !== 'acp' || shell[6] !== '--sessions-dir' || shell[7] !== launch[5]
+    || native.length !== shell.length - 3 || !shell.slice(4).every((arg, i) => native[i + 1] === arg)) return;
+  return `${guard}:${start}`;
 }
 
 function peerBelongsToCurrentTurn(input: {
@@ -204,12 +233,14 @@ function peerBelongsToCurrentTurn(input: {
   preDispatchGitProcesses?: ReadonlySet<string>;
   /** The session runs the Codex CLI. */
   codexCli: boolean;
+  onlyLoopsRunner?: number;
   onRefusal?: (reason: string) => void;
 }): boolean {
   const stop = (reason: string) => { input.onRefusal?.(`lineage walk stopped: ${reason}`); return false; };
   if (!supportsKernelProcessInspection(input.procRoot)) return stop('platform unsupported');
   const darwinMode = usesDarwinLibproc(input.procRoot);
   let pid = input.peer.pid;
+  let matchedGuard: string | undefined;
   let hasPriorGitAncestor = false;
   for (let depth = 0; depth < 32 && pid > 1; depth++) {
     if (input.trustedRootPids.has(pid)) return input.preDispatchGitProcesses ? hasPriorGitAncestor : true;
@@ -243,19 +274,23 @@ function peerBelongsToCurrentTurn(input: {
     const processIdentity = `${pid}:${started}`;
     const existedBeforeDispatch = input.preDispatchGitProcesses?.has(processIdentity);
     if (input.preexistingProcessIdentities.has(processIdentity) || existedBeforeDispatch) {
-      const nativeHost = isNativeCodexToolHost(pid, parent, input.procRoot, input.trustedRootPids, input.codexCli)
+      const isGuard = matchedGuard === processIdentity && parent === input.onlyLoopsRunner;
+      matchedGuard = !isGuard && input.onlyLoopsRunner && pid !== input.peer.pid
+        ? onlyLoopsGuardIdentity(pid, parent, input.onlyLoopsRunner, input.procRoot, input.preexistingProcessIdentities)
+        : undefined;
+      const nativeHost = isGuard || !!matchedGuard || isNativeCodexToolHost(pid, parent, input.procRoot, input.trustedRootPids, input.codexCli)
         || (input.codexCli && isNativeCodexProcess(pid, input.procRoot, input.trustedRootPids));
       if (input.preDispatchGitProcesses) {
         // A persistent CLI dispatcher belongs to every turn. Only an older
         // task below it can establish that this Git call predates dispatch.
         if (!nativeHost && existedBeforeDispatch) hasPriorGitAncestor = true;
       } else {
-        // Only traverse the native dispatcher or the native Codex binary as an
+        // Only traverse the verified native dispatch machinery as an
         // ancestor of a new tool. Neither can itself claim this turn, nor can
         // old tool descendants.
         if (pid === input.peer.pid) return stop(`pid ${pid} comm ${comm()} is the peer itself and was pre-existing`);
         if (!nativeHost) {
-          return stop(`pid ${pid} comm ${comm()} was pre-existing and is not ${input.codexCli ? 'a native Codex process under a trusted root' : 'the native Codex tool host (the session does not run the Codex CLI)'}`);
+          return stop(`pid ${pid} comm ${comm()} was pre-existing and is not ${input.codexCli ? 'a native Codex process under a trusted root' : input.onlyLoopsRunner ? 'the verified OnlyLoops ACP host' : 'the native Codex tool host (the session does not run the Codex CLI)'}`);
         }
       }
       if (readProcStart(pid, input.procRoot) !== started) return stop(`pid ${pid} comm ${comm()} changed start time`);
@@ -283,6 +318,7 @@ export interface CurrentTurnPeerAttestation {
   workerPid: number;
   workerProcStart: string;
   expectedScheduledTurnId?: string;
+  botActorOwnerEmail?: string;
   processIdentities: string[];
 }
 
@@ -303,6 +339,11 @@ export interface CurrentTurnPeerAttestationInput {
   allowScheduledToolActor?: boolean;
   /** 仅 Actor 查询提供当前模式解析；只有 native 才可读取控制人，工具凭据证明保持独立。 */
   scheduledControlActorMode?: (ds: DaemonSession) => CliExecutionMode;
+  /** Current-actor only: opt-in policy reader allowing a bot turn whose caller
+   * matched canonical `botActorOwnerBindings` to act as its verified human owner. */
+  botActorOwnerPolicy?: (ds: DaemonSession) => Pick<TriggerUserAuthConfig, 'enabled' | 'allowBotActorOwner'> | null | undefined;
+  /** Optional live blocked open_ids for the target bot; blocks owner promotion. */
+  blockedOpenIds?: (ds: DaemonSession) => readonly string[] | undefined;
 }
 
 /**
@@ -348,7 +389,20 @@ export function attestCurrentExecutionLoopbackPeer(
     ? ds?.scheduledControlActors?.get(turnId) : undefined;
   const expectedScheduledControlActor = scheduledControlActorMode === 'native' && input.expectedScheduledTurnId
     ? ds?.scheduledControlActors?.get(input.expectedScheduledTurnId) : undefined;
-  const attestedCallerOpenId = callerOpenId ?? scheduledToolActor?.openId ?? scheduledControlActor?.openId;
+  const botActorOwner = (() => {
+    if (!ds || !input.botActorOwnerPolicy) return undefined;
+    try {
+      return resolveConfiguredBotOwnerActor({
+        policy: input.botActorOwnerPolicy(ds),
+        trustedCaller: ds.managedTurnOrigin?.trustedCaller,
+        callerOpenId,
+        speakers: ds.managedTurnOrigin?.speakers,
+        provenanceIncomplete: ds.managedTurnOrigin?.provenanceIncomplete,
+        blockedOpenIds: input.blockedOpenIds?.(ds),
+      });
+    } catch { return undefined; }
+  })();
+  const attestedCallerOpenId = botActorOwner?.openId ?? callerOpenId ?? scheduledToolActor?.openId ?? scheduledControlActor?.openId;
   const expectedScheduledCallerOpenId = scheduledCaller?.requestUserOpenId
     ?? expectedScheduledToolActor?.openId ?? expectedScheduledControlActor?.openId;
   const refuse = (reason: string): null => { input.onRefusal?.(reason); return null; };
@@ -400,6 +454,7 @@ export function attestCurrentExecutionLoopbackPeer(
   if (!peerBelongsToCurrentTurn({
     peer: input.peer, trustedRootPids, procRoot,
     preexistingProcessIdentities, preDispatchGitProcesses,
+    onlyLoopsRunner: (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'onlyloops' ? cliPid : undefined,
     codexCli: (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'codex',
     onRefusal: reason => input.onRefusal?.(`${reason}; ${roots}`),
   })) {
@@ -415,6 +470,7 @@ export function attestCurrentExecutionLoopbackPeer(
     ...(input.expectedScheduledTurnId
       ? { expectedScheduledTurnId: input.expectedScheduledTurnId }
       : {}),
+    ...(botActorOwner ? { botActorOwnerEmail: botActorOwner.email } : {}),
     processIdentities: [...processIdentities],
   };
 }
@@ -457,6 +513,7 @@ export function currentTurnPeerAttestationStable(
     && again.enginePid === frozen.enginePid
     && again.engineProcStart === frozen.engineProcStart
     && again.expectedScheduledTurnId === frozen.expectedScheduledTurnId
+    && again.botActorOwnerEmail === frozen.botActorOwnerEmail
     && JSON.stringify(again.processIdentities) === JSON.stringify(frozen.processIdentities);
 }
 
@@ -469,6 +526,8 @@ export async function resolveDaemonCurrentActor(input: {
   procRoot?: string;
   expectedScheduledTurnId?: string;
   scheduledControlActorMode?: CurrentTurnPeerAttestationInput['scheduledControlActorMode'];
+  botActorOwnerPolicy?: CurrentTurnPeerAttestationInput['botActorOwnerPolicy'];
+  blockedOpenIds?: CurrentTurnPeerAttestationInput['blockedOpenIds'];
 }): Promise<CurrentActorDaemonResult> {
   const procRoot = input.procRoot ?? '/proc';
   const attestInput = {
@@ -477,6 +536,12 @@ export async function resolveDaemonCurrentActor(input: {
     allowScheduledToolActor: true,
     ...(input.scheduledControlActorMode
       ? { scheduledControlActorMode: input.scheduledControlActorMode }
+      : {}),
+    ...(input.botActorOwnerPolicy
+      ? { botActorOwnerPolicy: input.botActorOwnerPolicy }
+      : {}),
+    ...(input.blockedOpenIds
+      ? { blockedOpenIds: input.blockedOpenIds }
       : {}),
     ...(input.expectedScheduledTurnId
       ? { expectedScheduledTurnId: input.expectedScheduledTurnId }
@@ -492,6 +557,9 @@ export async function resolveDaemonCurrentActor(input: {
   let email: string;
   try { email = normalizeActorEmail(identity.email); }
   catch { return { ok: false, error: 'current_actor_unverified' }; }
+  if (frozen.botActorOwnerEmail && email !== frozen.botActorOwnerEmail) {
+    return { ok: false, error: 'current_actor_unverified' };
+  }
 
   if (!currentTurnPeerAttestationStable(frozen, attestInput)) {
     return { ok: false, error: 'current_actor_unverified' };

@@ -1,3 +1,4 @@
+import { unexecutedCapacityPreparations } from './execution-capacity-rollback.js';
 import type { V3WorkflowGateApproval } from './event-contract.js';
 import { workflowGateApprovalFromEvents } from './human-gate-policy.js';
 import { chatBoundWorkflowWriteOptions } from './botmux-host-policy.js';
@@ -55,6 +56,7 @@ import {
   freezeDagBotSnapshots,
   parseFrozenBotSnapshots,
   serializeFrozenBotSnapshots,
+  workflowLarkSecretById,
 } from './bot-resolve.js';
 import {
   loadAuthorizedV3Run,
@@ -958,7 +960,7 @@ export async function driveV3Run(runId: string, deps: V3DaemonRunDeps): Promise<
   }
   const binding = context.binding;
   // Secret resolver by larkAppId from live bots.json; no env fallback (contract).
-  const secretById = new Map(bots.map((b) => [b.larkAppId, b.larkAppSecret]));
+  const secretById = workflowLarkSecretById(bots);
   const resolveLarkAppSecret = (larkAppId: string): string | undefined => secretById.get(larkAppId);
 
   // codex's throw-based validator → runtime's result-style seam (override-able for tests).
@@ -1009,6 +1011,7 @@ export async function driveV3Run(runId: string, deps: V3DaemonRunDeps): Promise<
     ),
     ...(deps.cancelSignal ? { cancelSignal: deps.cancelSignal } : {}),
     // Real BOTMUX_* identity env for worker CLI children (see RunNodeRequest.chatBinding).
+    ...(context.envelope?.creatorBirthRef ? { creatorBirthRef: context.envelope.creatorBirthRef } : {}),
     ...(binding ? { chatBinding: binding } : {}),
   };
 
@@ -1090,7 +1093,7 @@ function handoffAcceptTimeoutMs(): number {
 function defaultMakeRunNode(
   resolveLarkAppSecret: (larkAppId: string) => string | undefined,
 ): V3RuntimeDeps['runNode'] {
-  const { runNode } = createEphemeralPool({ resolveLarkAppSecret });
+  const { runNode } = createEphemeralPool({ resolveLarkAppSecret, daemonManagedLarkIdentity: true });
   return runNode;
 }
 
@@ -2014,7 +2017,7 @@ export function reconcileV3PendingGates(baseDir: string = defaultBaseDir(), owne
         snap.runStatus === 'failed' ||
         snap.runStatus === 'cancelled'
       ) {
-        if (!hasOpenAttempts) continue;
+        if (!hasOpenAttempts && unexecutedCapacityPreparations(runDir, runId, events).length === 0) continue;
         const binding = readV3RunChatBinding(runDir);
         if (ownerLarkAppId && binding?.larkAppId !== ownerLarkAppId) continue;
         if (!binding) continue;

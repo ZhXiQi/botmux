@@ -21,7 +21,7 @@ import { SessionContractStore } from '../src/services/session-contract-store.js'
 import { SessionController } from '../src/core/session-controller.js';
 
 vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '' } } }));
-vi.mock('../src/bot-registry.js', () => ({ getBot: vi.fn(), getBotClient: vi.fn(), normalizeUsageDisplay: () => 'off' }));
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off', getBot: vi.fn(), getBotClient: vi.fn(), normalizeUsageDisplay: () => 'off' }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionUsageSnapshot: vi.fn(() => ({ context: null, tokens: null })) }));
 vi.mock('../src/im/lark/card-handler.js', () => ({ resolveCardOperatorUnionId: vi.fn() }));
 vi.mock('../src/im/lark/client.js', () => ({
@@ -30,6 +30,14 @@ vi.mock('../src/im/lark/client.js', () => ({
 }));
 
 const settle = async () => { for (let i = 0; i < 50; i++) await Promise.resolve(); };
+
+// These cases drive many real card/store scenarios through source-sliced
+// worker-pool closures. The harness now caches the worker-pool.ts parse, but
+// on the oversubscribed self-hosted CI pool the old 10s/15s per-case caps
+// still fired (one case crossed 10006ms while neighbours ran 6.7–9.7s). Use
+// the repo's common 30s slow-test budget; assertions and behaviour are
+// unchanged and a genuinely hung case still fails at this cap.
+const SLOW_POOL_TEST_TIMEOUT_MS = 30_000;
 
 describe('unified replies with an independent native CoT channel', () => {
   let dir: string;
@@ -152,13 +160,75 @@ describe('unified replies with an independent native CoT channel', () => {
     expect(send).toHaveBeenCalledTimes(1);
     expect(vi.mocked(updateMessage).mock.calls.every(([, id]) => id === 'om_answer')).toBe(true);
     expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
-    expect(events().filter(e => e.type === 'REASONING_MESSAGE_CONTENT').map(e => e.content.delta))
+    expect(events().filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta))
       .toEqual(['progress 0', 'progress 1', 'progress 2', 'progress 3']);
     expect(events().at(-1)?.type).toBe('RUN_FINISHED');
     const card = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn' })!;
     expect(card.finalText).toBe('final answer');
     expect(card.activity).toEqual([]);
     expect(vi.mocked(updateMessage).mock.calls.at(-1)?.[2]).toContain('final answer');
+  });
+
+  it('omits internal thinking from unified in-card activity when cotShowThinking is false while keeping narration and tools', async () => {
+    bot.config.cotEnabled = true;
+    bot.config.replyCardNativeCot = false;
+    bot.config.cotShowThinking = false;
+    const handle = worker();
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'start' }, send);
+    handle({
+      ...update(''),
+      entries: [
+        { kind: 'thinking', text: '内部思考（应隐藏）' },
+        { kind: 'text', text: '先检查依赖' },
+        { kind: 'text', text: 'BOTMUX_NOTHING_TO_SEND' },
+        { kind: 'tool_call', id: 'tc1', name: 'Read', args: '{"file_path":"package.json"}' },
+      ],
+    });
+    await settle();
+    await flushTurnReplyTools(ds, 'om_turn');
+    const card = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn' })!;
+    expect(card.activity).toEqual([
+      { kind: 'thinking', id: 'thinking:1', text: '先检查依赖' },
+      { kind: 'tool', id: 'tc1' },
+    ]);
+  });
+
+  it('preserves native CoT ordering barrier and renders tools/narration when replyCardNativeCot is true and cotShowThinking is false', async () => {
+    bot.config.cotEnabled = false;
+    bot.config.replyCardNativeCot = true;
+    bot.config.cotShowThinking = false;
+    const handle = worker();
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'start' }, send);
+    // Native bubble was created before the answer card; answer card stays deferred until final.
+    expect(send).not.toHaveBeenCalled();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(1);
+
+    handle({
+      ...update(''),
+      entries: [{ kind: 'thinking', text: '隐藏思考' }],
+    });
+    await settle();
+    handle({
+      ...update(''),
+      entries: [
+        { kind: 'thinking', text: '隐藏思考' },
+        { kind: 'tool_call', id: 'tc1', name: 'Read', args: '{"file_path":"README.md"}' },
+        { kind: 'tool_result', id: 'tc1', result: 'ok' },
+        { kind: 'text', text: '已读取文档' },
+      ],
+    });
+    await settle();
+    await updateTurnReplyCard(ds, 'om_turn', finalAnswer('完成'), send);
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'terminal', phase: 'completed' }, send);
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settle();
+
+    const evs = events();
+    expect(evs.some(e => e.type.startsWith('REASONING_'))).toBe(false);
+    expect(evs.filter(e => e.type === 'TOOL_CALL_START')).toHaveLength(1);
+    expect(evs.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['已读取文档']);
+    expect(evs.at(-1)?.type).toBe('RUN_FINISHED');
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it.each(['create', 'prologue'] as const)('waits for a slow native %s before publishing the first answer', async stage => {
@@ -483,7 +553,7 @@ describe('unified replies with an independent native CoT channel', () => {
     expect(new TurnReplyCardStore(dir).read(key)).toMatchObject({
       messageId: 'om_answer', phase: 'completed', displayRetired: true, externalFinal: true,
     });
-  }, 10_000);
+  }, SLOW_POOL_TEST_TIMEOUT_MS);
 
   it('does not flush buffered activity into a new card for a silent never-shown display', async () => {
     const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn' };
@@ -596,7 +666,7 @@ describe('unified replies with an independent native CoT channel', () => {
     expect(retired.pendingCreate).toBeUndefined();
     expect(retired.pendingPatch).toBeUndefined();
     expect(retired.publishPending).toBeUndefined();
-  }, 10_000);
+  }, SLOW_POOL_TEST_TIMEOUT_MS);
 
   it('does not touch runtime or persistent display state when retirement does not own the turn', async () => {
     ds.replyCardRunningTurnId = 'om_turn';
@@ -771,7 +841,7 @@ describe('unified replies with an independent native CoT channel', () => {
     });
     expect(retired).toMatchObject({ phase: 'ambiguous', progress: ['Transcript unavailable'] });
     expect(retired?.pendingPatch).toBeUndefined();
-  }, 10_000);
+  }, SLOW_POOL_TEST_TIMEOUT_MS);
 
   it('uses the stable-UUID text outbox after a definitive human card withdrawal', async () => {
     await updateTurnReplyCard(ds, 'om_turn', { kind: 'start' }, send);
@@ -805,7 +875,7 @@ describe('unified replies with an independent native CoT channel', () => {
       larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn',
     })?.withdrawn).toBe(true);
     expect(send).toHaveBeenCalledOnce();
-  }, 15_000);
+  }, SLOW_POOL_TEST_TIMEOUT_MS);
 
   it('does not classify a withdrawn card as text-safe after ownership is lost', async () => {
     await updateTurnReplyCard(ds, 'om_turn', { kind: 'start' }, send);
@@ -833,7 +903,7 @@ describe('unified replies with an independent native CoT channel', () => {
     expect(new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn' }))
       .toMatchObject({ phase: 'ambiguous', progress: ['Transcript unavailable'] });
     expect(send).toHaveBeenCalledTimes(1);
-  }, 10_000);
+  }, SLOW_POOL_TEST_TIMEOUT_MS);
 
   it('leaves the notice fallback available when isolation is enabled during a tool PATCH', async () => {
     bot.config.cotEnabled = true;

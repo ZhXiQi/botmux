@@ -16,14 +16,18 @@
  *            Compare API (`base_sha...requested_sha`, checking both `filename`
  *            and `previous_filename` for renames, failing closed on >=300 file
  *            truncation or API error). External fork PRs touching any sensitive
- *            path are ALWAYS routed to `ubuntu-latest` regardless of fork author
- *            trust or `--runner=self-hosted`.
- *   Gate 4 — Tiered self-hosted pool routing: when `SELF_HOSTED_TEST_RUNNERS ==
- *            'true'`, not downgraded by `--runner=hosted`, and not blocked by
- *            Gate 3, same-repo PRs and external fork PRs authored by logins in
- *            `SELF_HOSTED_TRUSTED_FORK_AUTHORS` route to `botmux-ci`; all other
- *            external PRs run safely on `ubuntu-latest`. `--runner=self-hosted`
- *            never escalates privilege past any gate.
+ *            path are ALWAYS routed to `ubuntu-latest`, even with
+ *            `--runner=self-hosted`.
+ *   Gate 4 — Explicit self-hosted pool authorization: when
+ *            `SELF_HOSTED_TEST_RUNNERS == 'true'` and `--runner=hosted` is absent,
+ *            same-repo PRs route to `botmux-ci` by default. An external fork PR
+ *            routes there only after Gate 3 verifies its complete diff is clean
+ *            AND a maintainer or Review Bot explicitly supplies
+ *            `--runner=self-hosted` for the exact SHA. That flag is permitted only
+ *            after the reviewer has read the complete exact-SHA diff and confirmed
+ *            it contains no malicious code. A bare `/ci <sha>` on an external fork
+ *            fails closed to `ubuntu-latest`; no flag bypasses Gates 1–3 or the
+ *            global kill-switch.
  *
  * Zero external dependencies — Node built-ins only (Node >= 22 / Bun compatible).
  */
@@ -205,17 +209,6 @@ export function resolveMaintainerAllowlist(raw, repository = '') {
     ? repoOwner.toLowerCase()
     : DEFAULT_MAINTAINER_FALLBACK;
   return [fallback];
-}
-
-/**
- * Resolve the trusted external fork authors list from
- * `vars.SELF_HOSTED_TRUSTED_FORK_AUTHORS`. Never hardcodes any external login.
- *
- * @param {string | null | undefined} raw
- * @returns {string[]}
- */
-export function parseTrustedForkAuthors(raw) {
-  return parseLoginList(raw);
 }
 
 /**
@@ -518,7 +511,6 @@ export function evaluateDispatchGates({
   defaultBranch = 'master',
   maintainersRaw = '',
   selfHostedEnabledRaw = '',
-  trustedForkAuthorsRaw = '',
   pr = null,
   baseAncestry = null,
   compareDiff = null,
@@ -678,13 +670,12 @@ export function evaluateDispatchGates({
     };
   }
 
-  // Gate 3 & Gate 4: Sensitive file hard block + tiered self-hosted routing.
+  // Gate 3 & Gate 4: Sensitive file hard block + explicit self-hosted routing.
   const headRepoFull = typeof pr.head?.repo?.full_name === 'string' ? pr.head.repo.full_name.trim() : '';
   const isSameRepo = Boolean(repository && headRepoFull)
     && headRepoFull.toLowerCase() === repository.trim().toLowerCase();
   const prAuthor = typeof pr.user?.login === 'string' ? pr.user.login.trim().toLowerCase() : '';
   const selfHostedEnabled = String(selfHostedEnabledRaw ?? '').trim() === 'true';
-  const trustedForkAuthors = parseTrustedForkAuthors(trustedForkAuthorsRaw);
 
   let diffVerified = false;
   let sensitiveBlocked = false;
@@ -715,7 +706,7 @@ export function evaluateDispatchGates({
   }
 
   let useSelfHosted = false;
-  let routingReason = 'untrusted-fork-author';
+  let routingReason = 'external-fork-default-hosted';
 
   if (!selfHostedEnabled) {
     useSelfHosted = false;
@@ -733,15 +724,19 @@ export function evaluateDispatchGates({
     routingReason = 'external-fork-diff-unverified';
   } else if (sensitiveBlocked) {
     // Gate 3 hard block: external fork touching sensitive paths NEVER enters
-    // self-hosted pool, even for trusted fork authors or `--runner=self-hosted`.
+    // the self-hosted pool, even with `--runner=self-hosted`.
     useSelfHosted = false;
     routingReason = 'external-fork-sensitive-paths';
-  } else if (prAuthor && trustedForkAuthors.includes(prAuthor)) {
+  } else if (requestedRunner === 'self-hosted') {
+    // The maintainer/Review Bot must read the complete exact-SHA diff and confirm
+    // it has no malicious code before explicitly authorizing the self-hosted pool.
     useSelfHosted = true;
-    routingReason = 'trusted-fork-author';
+    routingReason = 'explicit-self-hosted-external-fork';
   } else {
+    // A bare `/ci <sha>` never implicitly authorizes external fork code for the
+    // self-hosted pool, regardless of author identity or legacy caller fields.
     useSelfHosted = false;
-    routingReason = 'untrusted-fork-author';
+    routingReason = 'external-fork-default-hosted';
   }
 
   return {
@@ -768,10 +763,10 @@ const ROUTING_REASON_LABELS = Object.freeze({
   'kill-switch-disabled': 'SELF_HOSTED_TEST_RUNNERS kill-switch is disabled',
   'forced-hosted-by-flag': 'explicitly downgraded via `--runner=hosted`',
   'same-repo-pr': 'same-repository PR',
-  'trusted-fork-author': 'trusted external fork author with clean diff',
+  'explicit-self-hosted-external-fork': 'maintainer explicitly selected self-hosted for this exact-SHA external fork via `--runner=self-hosted`; complete Compare diff verified clean',
   'external-fork-sensitive-paths': 'external fork PR touched sensitive CI/build/config paths (hard-blocked to hosted)',
   'external-fork-diff-unverified': 'external fork PR diff could not be fully verified or hit 300-file cap (fail-closed to hosted)',
-  'untrusted-fork-author': 'external fork author not in SELF_HOSTED_TRUSTED_FORK_AUTHORS (fail-closed to hosted)',
+  'external-fork-default-hosted': 'external fork requires complete exact-SHA diff review and explicit `--runner=self-hosted` (fail-closed to hosted)',
 });
 
 function formatMarkdownCodeSpan(value) {
@@ -806,6 +801,57 @@ export function formatDispatchReceiptComment({
   }
   lines.push(`- **Workflow run**: ${runUrl}`);
   return lines.join('\n');
+}
+
+/**
+ * Stable marker every approved-dispatch receipt starts with. Only receipt
+ * comments are a trustworthy registry of ci-dispatch run ids for a PR: user
+ * comments may quote arbitrary run URLs (other workflows, other repos), and
+ * rejection comments belong to gates that never start CI.
+ */
+export const DISPATCH_RECEIPT_MARKER = 'CI dispatched for `';
+// Receipts are posted with the built-in GITHUB_TOKEN, so their author is the
+// Actions bot. Trusting only bot-authored receipts prevents a malicious comment
+// from smuggling arbitrary run ids into the cancellation list.
+export const DISPATCH_BOT_LOGIN = 'github-actions[bot]';
+export const CI_DISPATCH_WORKFLOW_PATH = '.github/workflows/ci-dispatch.yml';
+const ACTIONS_RUN_URL_PATTERN = /\/actions\/runs\/([1-9][0-9]*)/g;
+// The receipt's own run link is the only line the formatter builds from the
+// trusted GITHUB_RUN_ID. Other receipt lines echo PR-controlled data (e.g.
+// sensitive file paths), which may itself contain an `/actions/runs/<id>`
+// fragment — or even the words "Workflow run". The label must therefore be
+// anchored to the START of the structural line emitted by
+// formatDispatchReceiptComment (`- **Workflow run**: <url>`); a substring match
+// would let a crafted filename on another line smuggle an arbitrary run id.
+// The formatter escapes CR/LF in file paths, so a filename cannot forge a fresh
+// line. Only the URL tail after the label is scanned.
+const RECEIPT_RUN_LINE_PATTERN = /^\s*(?:[-*]\s+)?\*\*Workflow run\*\*\s*:\s*(\S+)\s*$/i;
+
+/**
+ * Collect unique numeric workflow-run ids from dispatch receipt comments.
+ * Only receipts authored by the Actions bot are accepted: issue comments are
+ * writable by anyone, so a user comment that quotes the receipt marker must
+ * never become a cancellation target. Within a receipt only the anchored
+ * canonical "Workflow run" line is parsed, because the rest of the body
+ * contains attacker-influenced fields (file paths, SHAs). Pure and defensive.
+ */
+export function extractDispatchRunIdsFromReceipts(comments) {
+  const ids = new Set();
+  if (!Array.isArray(comments)) return [];
+  for (const comment of comments) {
+    if (comment?.user?.login !== DISPATCH_BOT_LOGIN) continue;
+    const body = typeof comment?.body === 'string' ? comment.body : '';
+    if (!body.includes(DISPATCH_RECEIPT_MARKER)) continue;
+    for (const line of body.split(/\r?\n/)) {
+      const runLine = line.match(RECEIPT_RUN_LINE_PATTERN);
+      if (!runLine) continue;
+      for (const match of runLine[1].matchAll(ACTIONS_RUN_URL_PATTERN)) {
+        const runId = Number(match[1]);
+        if (Number.isSafeInteger(runId) && runId > 0) ids.add(runId);
+      }
+    }
+  }
+  return [...ids].sort((a, b) => a - b);
 }
 
 export function formatGateRejectionComment({
@@ -1044,6 +1090,117 @@ async function fetchCommitStatuses({ fetchImpl, sleepImpl, apiBase, token, repos
   }
   // Never mistake a capped history for proof that no newer generation exists.
   return { ok: false, statuses: null, error: 'Commit Statuses history exceeds 1000 entries; freshness is inconclusive' };
+}
+
+// Receipt comments are the per-PR dispatch registry (issue_comment runs do not
+// expose their PR number on the Actions run object). 10 pages * 100 comments
+// is far beyond any real PR and bounds the gate's API budget.
+const DISPATCH_RECEIPT_PAGE_LIMIT = 10;
+
+/**
+ * Actively cancel older ci-dispatch runs of the same PR so repeated `/ci`
+ * generations do not pile up on the runner pool.
+ *
+ * Safety invariants:
+ *   • only run ids found in approved-dispatch receipt comments are targeted;
+ *   • only ids strictly smaller than the current run id are cancelled. Run ids
+ *     are globally monotonic, so a newer dispatch can never be cancelled by an
+ *     older gate, and the current run is excluded;
+ *   • every failure is best-effort and reported, never thrown — the new
+ *     dispatch must proceed even if cancellation is unavailable (e.g. token
+ *     lacks actions:write or the run already finished).
+ */
+export async function cancelSupersededDispatchRuns({
+  fetchImpl = globalThis.fetch,
+  sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
+  apiBase = 'https://api.github.com',
+  token,
+  repository,
+  prNumber,
+  currentRunId,
+  pageLimit = DISPATCH_RECEIPT_PAGE_LIMIT,
+  log = () => {},
+} = {}) {
+  const result = { candidates: [], canceled: [], alreadyFinished: [], skipped: [], errors: [], receiptScanFailed: false };
+  const currentId = Number(currentRunId);
+  if (!repository || !prNumber || !token || !Number.isSafeInteger(currentId) || currentId <= 0) {
+    return result;
+  }
+
+  const receiptRunIds = new Set();
+  for (let page = 1; page <= pageLimit; page += 1) {
+    const commentsRes = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      path: `/repos/${repository}/issues/${prNumber}/comments?per_page=100&page=${page}`,
+    });
+    if (!commentsRes.ok || !Array.isArray(commentsRes.data)) {
+      result.receiptScanFailed = true;
+      result.errors.push({ stage: 'list-comments', error: commentsRes.error ?? 'Comments API returned a non-array response' });
+      log(`[ci-dispatch] Warning: failed to scan PR #${prNumber} receipt comments on page ${page}: ${commentsRes.error ?? 'unexpected response'}`);
+      break;
+    }
+    for (const runId of extractDispatchRunIdsFromReceipts(commentsRes.data)) receiptRunIds.add(runId);
+    if (commentsRes.data.length < 100) break;
+  }
+
+  // Strictly older generations only. Equality is the current run itself.
+  result.candidates = [...receiptRunIds]
+    .filter((runId) => runId < currentId)
+    .sort((a, b) => a - b);
+
+  for (const runId of result.candidates) {
+    // Defense in depth: re-verify the run is actually a CI Dispatch run before
+    // issuing a state-changing cancel. Receipts are bot-authored, but this also
+    // bounds blast radius if parsing ever drifts.
+    const runRes = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      method: 'GET',
+      path: `/repos/${repository}/actions/runs/${runId}`,
+      maxAttempts: 2,
+    });
+    if (!runRes.ok || typeof runRes.data !== 'object' || runRes.data === null) {
+      result.errors.push({ stage: 'get-run', runId, error: runRes.error ?? 'Run API returned a non-object response' });
+      log(`[ci-dispatch] Warning: refusing to cancel run ${runId}: run lookup failed (${runRes.error ?? 'unexpected response'})`);
+      continue;
+    }
+    if (runRes.data.path !== CI_DISPATCH_WORKFLOW_PATH) {
+      result.skipped.push({ runId, reason: `path=${String(runRes.data.path ?? 'unknown')}` });
+      log(`[ci-dispatch] Skipping run ${runId}: path ${String(runRes.data.path ?? 'unknown')} is not ${CI_DISPATCH_WORKFLOW_PATH}`);
+      continue;
+    }
+    if (runRes.data.status === 'completed') {
+      result.alreadyFinished.push(runId);
+      continue;
+    }
+    const cancelRes = await githubRequest({
+      fetchImpl,
+      sleepImpl,
+      apiBase,
+      token,
+      method: 'POST',
+      path: `/repos/${repository}/actions/runs/${runId}/cancel`,
+      maxAttempts: 2,
+    });
+    if (cancelRes.ok) {
+      result.canceled.push(runId);
+      log(`[ci-dispatch] Cancelled superseded CI dispatch run ${runId} for PR #${prNumber}`);
+    } else if (cancelRes.status === 400 || cancelRes.status === 409) {
+      // Raced to completion between the GET and cancel — expected for
+      // generations that finished while the new gate was being evaluated.
+      result.alreadyFinished.push(runId);
+    } else {
+      result.errors.push({ stage: 'cancel-run', runId, error: cancelRes.error });
+      log(`[ci-dispatch] Warning: failed to cancel superseded run ${runId}: ${cancelRes.error}`);
+    }
+  }
+
+  return result;
 }
 
 const STATUS_LOCK_REF_PREFIX = 'ci-dispatch-locks/';
@@ -1439,7 +1596,6 @@ async function runDispatchGateUnlocked({
     defaultBranch,
     maintainersRaw: env.CI_DISPATCH_MAINTAINERS ?? '',
     selfHostedEnabledRaw: env.SELF_HOSTED_TEST_RUNNERS ?? '',
-    trustedForkAuthorsRaw: env.SELF_HOSTED_TRUSTED_FORK_AUTHORS ?? '',
     pr,
     baseAncestry,
     compareDiff,
@@ -1591,11 +1747,36 @@ async function runDispatchGateUnlocked({
     log(`[ci-dispatch] Warning: failed to post dispatch receipt comment: ${commentRes.error}`);
   }
 
+  // Newest dispatch wins the runner pool: actively cancel older generations
+  // of this PR. Concurrency groups intentionally stay per-generation (see
+  // ci.yml) so a re-run of an old attempt can never reverse-cancel this run;
+  // this age-ordered API sweep is the missing forward-cancellation half. It is
+  // best-effort and never blocks the approved dispatch.
+  const cancellation = await cancelSupersededDispatchRuns({
+    fetchImpl,
+    sleepImpl,
+    apiBase,
+    token,
+    repository,
+    prNumber,
+    currentRunId: runId,
+    log,
+  });
+  if (cancellation.canceled.length > 0) {
+    log(`[ci-dispatch] Superseded-run cleanup for PR #${prNumber}: cancelled ${cancellation.canceled.length} older dispatch run(s)`);
+  }
+
+  if (decision.routingReason === 'explicit-self-hosted-external-fork') {
+    log(
+      `[ci-dispatch] Maintainer explicitly selected self-hosted for external fork PR #${prNumber} `
+      + `at exact head=${decision.headSha} via --runner=self-hosted`,
+    );
+  }
   log(
     `[ci-dispatch] Approved PR #${prNumber} head=${decision.headSha} base=${decision.baseSha} `
     + `use_self_hosted=${decision.useSelfHosted} reason=${decision.routingReason} generation=${dispatchGeneration}`,
   );
-  return { ...decision, dispatchGeneration, pendingStatusErrors };
+  return { ...decision, dispatchGeneration, pendingStatusErrors, supersededCancellation: cancellation };
 }
 
 async function fetchAllRunJobs({ fetchImpl, sleepImpl, apiBase, token, repository, runId }) {

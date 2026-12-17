@@ -14,6 +14,9 @@
  * write race. The lock is also re-acquired around the read so the modify
  * step always works against the latest on-disk snapshot.
  */
+import { normalizeTraceFollowup, parseTraceFollowup } from '../core/oncall-trace-followup.js';
+import { createHash } from 'node:crypto';
+import { traceCommandHelp, tracePromptDefaults, tracePromptOverrides, type TracePrompts } from '../utils/oncall-trace-prompts.js';
 import { readFileSync, statSync } from 'node:fs';
 import { findOncallChat, getBot, listOncallChats, type BotDefaultOncall, type OncallChat } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
@@ -166,7 +169,7 @@ export function getBotDefaultOncall(larkAppId: string): {
  */
 export async function updateBotDefaultOncall(
   larkAppId: string,
-  patch: { enabled: boolean; workingDir: string },
+  patch: { enabled: boolean; workingDir: string; traceDir?: string },
 ): Promise<{ ok: true; defaultOncall: BotDefaultOncall } | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
@@ -183,17 +186,24 @@ export async function updateBotDefaultOncall(
       // Disabled + empty input → keep the prior path so the toggle is round-
       // trippable. Disabled + explicit non-empty → user is replacing it.
       : (trimmed || prior?.workingDir || '');
+    const traceDir = (patch.enabled ? patch.traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
+    const traceThreadFollowup = normalizeTraceFollowup(prior?.traceThreadFollowup);
+    const traceChatFollowup = normalizeTraceFollowup(prior?.traceChatFollowup);
     next = {
+      ...(traceThreadFollowup ? { traceThreadFollowup } : {}),
+      ...(traceChatFollowup ? { traceChatFollowup } : {}),
       enabled: !!patch.enabled,
       workingDir: resolvedWorkingDir,
       since: nextSince,
+      ...(traceDir ? { traceDir } : {}),
+      ...(traceDir && traceDir === prior?.traceDir && prior.traceRetentionDays ? { traceRetentionDays: prior.traceRetentionDays } : {}),
+      ...(prior?.traceBytedcli === true ? { traceBytedcli: true } : {}),
     };
     entry.defaultOncall = next;
     return { write: true, result: next };
-  });
+  }, { onCommitted: () => { bot.config.defaultOncall = next!; } });
   if (!r.ok) return { ok: false, reason: r.reason };
 
-  bot.config.defaultOncall = next!;
   logger.info(
     `[oncall:${larkAppId}] defaultOncall ${next!.enabled ? 'enabled' : 'disabled'} ` +
     `(workingDir=${next!.workingDir || '∅'}, since=${next!.since})`,
@@ -226,22 +236,32 @@ export async function setWorkingDirMode(
   mode: 'off' | 'default' | 'oncall',
   workingDir: string,
   autoWorktree = false,
+  autoWorktreeNotify?: boolean,
+  traceDir?: string,
+  traceBytedcli?: boolean,
 ): Promise<
-  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean }
+  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean }
   | { ok: false; reason: string }
 > {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
+
+  if (autoWorktreeNotify !== undefined && typeof autoWorktreeNotify !== 'boolean') {
+    return { ok: false, reason: 'invalid_auto_worktree_notify' };
+  }
 
   const dir = (workingDir ?? '').trim();
   // The toggle only rides along with 'default' mode; force it off otherwise.
   const nextAutoWorktree = mode === 'default' && autoWorktree === true;
   let nextOncall: BotDefaultOncall | null = null;
   let nextWorkingDir: string | null = null;
+  let nextAutoWorktreeNotify = true;
+  let removedAutoboundChats: string[] = [];
 
   const r = await rmwBotEntry<{
     nextOncall: BotDefaultOncall;
     nextWorkingDir: string | null;
+    nextAutoWorktreeNotify: boolean;
     removedAutoboundChats: string[];
   }>(larkAppId, (entry) => {
     const prior: BotDefaultOncall | undefined = entry.defaultOncall;
@@ -253,6 +273,19 @@ export async function setWorkingDirMode(
       nextOncall = { enabled: false, workingDir: prior?.workingDir ?? '', since: prior?.since ?? 0 };
       nextWorkingDir = mode === 'default' ? dir : null;
     }
+    const nextTraceDir = (mode === 'oncall' ? traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
+    if (nextTraceDir) nextOncall.traceDir = nextTraceDir;
+    if (nextTraceDir && nextTraceDir === prior?.traceDir && prior.traceRetentionDays) nextOncall.traceRetentionDays = prior.traceRetentionDays;
+    // Explicit Dashboard value wins; an omitted value (older callers) keeps the
+    // saved preference so round-trips and mode switches never drop the capture.
+    const nextTraceBytedcli = traceBytedcli === undefined
+      ? prior?.traceBytedcli === true
+      : traceBytedcli === true;
+    if (nextTraceBytedcli) nextOncall.traceBytedcli = true;
+    const followup = normalizeTraceFollowup(prior?.traceThreadFollowup);
+    if (followup) nextOncall.traceThreadFollowup = followup;
+    const chatFollowup = normalizeTraceFollowup(prior?.traceChatFollowup);
+    if (chatFollowup) nextOncall.traceChatFollowup = chatFollowup;
 
     // Leaving an ENABLED oncall mode: chats that were auto-bound by the
     // defaultOncall flow must be released so they fall back to the bot-level
@@ -265,7 +298,7 @@ export async function setWorkingDirMode(
     // to a different dir is the user's explicit choice and is kept.
     const autobound: string[] = Array.isArray(entry.defaultOncallAutoboundChats)
       ? entry.defaultOncallAutoboundChats : [];
-    let removedAutoboundChats: string[] = [];
+    removedAutoboundChats = [];
     if (mode !== 'oncall' && prior?.enabled === true && autobound.length > 0) {
       const cur: OncallChat[] = Array.isArray(entry.oncallChats) ? entry.oncallChats : [];
       const kept: OncallChat[] = [];
@@ -284,29 +317,38 @@ export async function setWorkingDirMode(
     else entry.defaultWorkingDir = nextWorkingDir;
     if (nextAutoWorktree) entry.defaultWorkingDirAutoWorktree = true;
     else delete entry.defaultWorkingDirAutoWorktree;
-    return { write: true, result: { nextOncall, nextWorkingDir, removedAutoboundChats } };
+    // Missing field (older clients/Agent templates) preserves the freshest saved
+    // preference. Keep it across modes and auto-worktree toggles for round-trip.
+    if (autoWorktreeNotify === false) entry.defaultWorkingDirAutoWorktreeNotify = false;
+    else if (autoWorktreeNotify === true) delete entry.defaultWorkingDirAutoWorktreeNotify;
+    nextAutoWorktreeNotify = entry.defaultWorkingDirAutoWorktreeNotify !== false;
+    return { write: true, result: { nextOncall, nextWorkingDir, nextAutoWorktreeNotify, removedAutoboundChats } };
+  }, {
+    onCommitted: () => {
+      // Publish after rename while still holding the write lock. Lock teardown
+      // can await a slow close after releasing the lock; publishing on return
+      // would let that older request overwrite a newer committed generation.
+      bot.config.defaultOncall = nextOncall!;
+      bot.config.defaultWorkingDir = nextWorkingDir ?? undefined;
+      bot.config.defaultWorkingDirAutoWorktree = nextAutoWorktree || undefined;
+      bot.config.defaultWorkingDirAutoWorktreeNotify = nextAutoWorktreeNotify ? undefined : false;
+      if (removedAutoboundChats.length > 0 && bot.config.oncallChats) {
+        bot.config.oncallChats = bot.config.oncallChats.filter(
+          c => !removedAutoboundChats.includes(c.chatId),
+        );
+      }
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
-
-  // Sync in-memory config (runtime reads bot.config directly — no restart needed).
-  bot.config.defaultOncall = nextOncall!;
-  bot.config.defaultWorkingDir = nextWorkingDir ?? undefined;
-  bot.config.defaultWorkingDirAutoWorktree = nextAutoWorktree || undefined;
-  const removedAutoboundChats = r.result.removedAutoboundChats;
-  if (removedAutoboundChats.length > 0 && bot.config.oncallChats) {
-    bot.config.oncallChats = bot.config.oncallChats.filter(
-      c => !removedAutoboundChats.includes(c.chatId),
-    );
-  }
   logger.info(
     `[oncall:${larkAppId}] working-dir mode=${mode} ` +
-    `(defaultWorkingDir=${nextWorkingDir ?? '∅'}, autoWorktree=${nextAutoWorktree}, ` +
+    `(defaultWorkingDir=${nextWorkingDir ?? '∅'}, autoWorktree=${nextAutoWorktree}, autoWorktreeNotify=${r.result.nextAutoWorktreeNotify}, ` +
     `oncall.enabled=${nextOncall!.enabled}, oncall.dir=${nextOncall!.workingDir || '∅'}` +
     (removedAutoboundChats.length > 0
       ? `, released autobound chats=[${removedAutoboundChats.join(', ')}]`
       : ''),
   );
-  return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree };
+  return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree, defaultWorkingDirAutoWorktreeNotify: r.result.nextAutoWorktreeNotify };
 }
 
 /**
@@ -418,4 +460,68 @@ export async function ensureDefaultOncallBound(
 // Test helper — read raw bots.json synchronously. Not for production use.
 export function _readRawConfigSyncForTesting(path: string): any[] {
   return JSON.parse(readFileSync(path, 'utf-8'));
+}
+
+/** Saving trace preferences must never advance the auto-bind cutoff. */
+export async function setOncallTraceSettings(appId: string, traceDir: string, days: number, current: () => boolean,
+  traceBytedcli?: boolean, traceThreadFollowup?: unknown, traceChatFollowup?: unknown) {
+  const bot = getBot(appId);
+  if (![0, 7, 30, 90].includes(days) || (!traceDir && days)) throw new Error('invalid_trace_retention');
+  const check = () => { if (!current()) throw new Error('owner_required'); };
+  let next: BotDefaultOncall;
+  const result = await rmwBotEntry(appId, entry => {
+    check();
+    if (entry.defaultOncall?.enabled !== true) throw new Error('oncall_required');
+    next = { ...entry.defaultOncall };
+    const followup = traceThreadFollowup === undefined
+      ? normalizeTraceFollowup(next.traceThreadFollowup) : parseTraceFollowup(traceThreadFollowup);
+    if (followup) next.traceThreadFollowup = followup;
+    else delete next.traceThreadFollowup;
+    const chatFollowup = traceChatFollowup === undefined
+      ? normalizeTraceFollowup(next.traceChatFollowup) : parseTraceFollowup(traceChatFollowup, 'chat');
+    if (chatFollowup) next.traceChatFollowup = chatFollowup;
+    else delete next.traceChatFollowup;
+    if (traceDir) next.traceDir = traceDir;
+    else delete next.traceDir;
+    if (traceBytedcli === true) next.traceBytedcli = true;
+    else if (traceBytedcli === false) delete next.traceBytedcli;
+    if (days) next.traceRetentionDays = days;
+    else delete next.traceRetentionDays;
+    entry.defaultOncall = next;
+    return next;
+  }, { beforeCommit: check, onCommitted: () => { bot.config.defaultOncall = next; } });
+  if (!result.ok) throw new Error('configuration_changed');
+  return result.result;
+}
+
+function promptSnapshot(appId: string, overrides?: Partial<TracePrompts>) {
+  const prompts = { ...tracePromptDefaults, ...overrides };
+  const revision = createHash('sha256').update(JSON.stringify([appId, prompts])).digest('hex');
+  return { prompts, revision, defaults: tracePromptDefaults, command: traceCommandHelp };
+}
+
+export function getOncallTracePrompts(appId: string) {
+  return promptSnapshot(appId, getBot(appId).config.oncallTracePrompts);
+}
+
+/** Independent of retention, directory and the new-group cutoff. Compare the
+ * actual persisted generation while holding the same lock used for the write. */
+export async function setOncallTracePrompts(appId: string, input: unknown, revision: unknown, current: () => boolean) {
+  const overrides = tracePromptOverrides(input, true);
+  const bot = getBot(appId);
+  const check = () => {
+    if (!current()) throw new Error('owner_required');
+    if (getBot(appId) !== bot) throw new Error('configuration_changed');
+  };
+  const result = await rmwBotEntry(appId, entry => {
+    check();
+    if (entry.defaultOncall?.enabled !== true || !entry.defaultOncall.traceDir) throw new Error('oncall_required');
+    const prior = promptSnapshot(appId, tracePromptOverrides(entry.oncallTracePrompts));
+    if (revision !== prior.revision) throw new Error('configuration_changed');
+    if (overrides) entry.oncallTracePrompts = overrides;
+    else delete entry.oncallTracePrompts;
+    return promptSnapshot(appId, overrides);
+  }, { beforeCommit: check, onCommitted: () => { bot.config.oncallTracePrompts = overrides; } });
+  if (!result.ok) throw new Error('configuration_changed');
+  return result.result;
 }

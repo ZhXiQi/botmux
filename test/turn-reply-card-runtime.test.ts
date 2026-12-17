@@ -31,7 +31,7 @@ vi.mock('../src/config.js', () => ({ config: {
 } }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionUsageSnapshot: vi.fn(() => ({ context: null, tokens: null })) }));
 vi.mock('../src/im/lark/card-handler.js', () => ({ resolveCardOperatorUnionId: vi.fn() }));
-vi.mock('../src/bot-registry.js', () => ({ getBot: vi.fn(), normalizeUsageDisplay: () => 'off' }));
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off', getBot: vi.fn(), normalizeUsageDisplay: () => 'off' }));
 vi.mock('../src/im/lark/client.js', () => ({
   updateMessage: vi.fn(async () => {}), uploadFile: vi.fn(), replyMessage: vi.fn(), sendMessage: vi.fn(),
   MessageWithdrawnError: class extends Error {},
@@ -714,6 +714,7 @@ describe('reply-card runtime eligibility and recovery', () => {
 
   it.each([
     { preferences: {}, visible: true },
+    { preferences: { replyFooterEffortSource: false }, visible: true },
     { preferences: { replyFooterModel: false }, visible: false },
     { preferences: { replyFooterEnabled: false }, visible: false },
   ])('applies model visibility $visible to unified cards with usage off', async ({ preferences, visible }) => {
@@ -739,7 +740,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(line?.content).toContain('gpt-5.6-sol');
     expect(line?.content).toMatch(/\bhigh\b/);
     // The native selection must be labelled, even when token usage is off.
-    expect(line?.content).toContain('已选');
+    expect(line?.content.includes('已选')).toBe(preferences.replyFooterEffortSource !== false);
   });
 
   it.each([false, true])('private replies bypass dynamic cards with an existing reservation=%s', async reserved => {

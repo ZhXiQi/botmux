@@ -11,7 +11,7 @@
  * Run: bun run vitest run test/command-router-oracle-diff.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { classifySlash, type SlashRouteDecision, type SlashRouteInput } from '../src/core/command-router.js';
+import { classifySlash, parseSlashCommandInvocation, type SlashRouteDecision, type SlashRouteInput } from '../src/core/command-router.js';
 import { SESSION_PHASES, type SessionPhase } from '../src/core/session-phase.js';
 import {
   legacySlashRoute,
@@ -54,6 +54,22 @@ const PASSTHROUGH_CONFIGS: Array<{ name: string; cliId?: string; passthrough: Re
   // PR #4273 起 /effort 对 atomcode 登记为 daemon 命令；此前 atomcode 不在 /effort 的
   // cliId 门控内，按透传集/未知转发处理（差异由下方 INTENTIONAL 规则登记）。
   { name: 'atomcode', cliId: 'atomcode', passthrough: BUILTIN, coldStart: new Set() },
+  // AtomCode 窄放行 /compact（与 qodercli #4796 齐平）：把窄放行集喂给冻结 oracle
+  // 与新路由器做穷举差分，覆盖 /compact 及其参数/多行形状；atomcode /effort 的既有
+  // 有意差异仍由下方 INTENTIONAL 的 #4273 规则按 cliId 吸收。
+  { name: 'codex-app 窄放行 /compact', cliId: 'codex-app', passthrough: new Set(['/compact']), coldStart: new Set() },
+  { name: 'atomcode 窄放行 /compact', cliId: 'atomcode', passthrough: new Set(['/compact']), coldStart: new Set() },
+  // PR #4358 起 /effort 对 qodercli 登记为 existingOnly daemon 命令；该轴先暴露
+  // 冻结 oracle 的 forward/unknown 行为，再由下方 INTENTIONAL 精确登记新决策。
+  { name: 'qodercli 无 raw 面', cliId: 'qodercli', passthrough: new Set(), coldStart: new Set() },
+  // PR #4796 起 qodercli 的生效透传集从空集改为窄放行 /compact
+  // （resolvePassthroughCommands 的 NARROW_FRAMED_PASSTHROUGH_COMMANDS）。
+  // classifySlash 本身未改：该轴把新配置集同时喂给冻结 oracle 与新路由器做穷举
+  // 差分，覆盖 /compact 及其参数/多行形状在窄放行配置下的判定；qoder /effort 的
+  // 既有有意差异仍由下方 INTENTIONAL 的 #4358 规则按 cliId 吸收。
+  { name: 'qodercli 窄放行 /compact（#4796）', cliId: 'qodercli', passthrough: new Set(['/compact']), coldStart: new Set() },
+  // OnlyLoops 会话内 /effort 登记为 existingOnly daemon 命令（ACP 热切 low|medium|high）。
+  { name: 'onlyloops 无 raw 面', cliId: 'onlyloops', passthrough: new Set(), coldStart: new Set() },
 ];
 const SENDERS: Array<{ name: string; senderIsBot: boolean; acceptSlashFromBots: boolean }> = [
   { name: '真人', senderIsBot: false, acceptSlashFromBots: true },
@@ -210,6 +226,19 @@ const INTENTIONAL: Array<(input: SlashRouteInput, legacy: any, next: any) => boo
   (input, legacy, next) => input.cliId === 'atomcode'
     && next.kind === 'daemon' && next.cmd === '/effort'
     && next.sessionPolicy === 'existing_only',
+  // PR #4358：Qoder 会话内 /effort 同样改为 existingOnly daemon 命令，经 ACP
+  // 热切/延迟确认；规则只在该 CLI 且新决策精确匹配时吸收 oracle 的 unknown 差异。
+  (input, legacy, next) => input.cliId === 'qodercli'
+    && next.kind === 'daemon' && next.cmd === '/effort'
+    && next.sessionPolicy === 'existing_only',
+  // OnlyLoops handles these locally instead of forwarding them as ordinary prompts.
+  (input, legacy, next) => input.cliId === 'onlyloops' && legacy.kind === 'forward'
+    && next.kind === 'daemon' && ['/new', '/clear', '/model'].includes(next.cmd)
+    && next.sessionPolicy === 'existing_only',
+  // OnlyLoops 会话内 /effort 登记为 existingOnly daemon 命令，经 ACP session/set_config_option 热切。
+  (input, legacy, next) => input.cliId === 'onlyloops'
+    && next.kind === 'daemon' && next.cmd === '/effort'
+    && next.sessionPolicy === 'existing_only',
 ];
 describe('classifySlash ↔ legacySlashRoute 穷举差分', () => {
   it('小字母表 × 长度 ≤ 3 × 入口 × 相位 × 透传配置 × 发送方：决策逐字相等', () => {
@@ -336,6 +365,94 @@ describe('remote-runner delegation oracle delta (#3469)', () => {
           }
         }
       }
+    }
+  });
+});
+
+describe('qodercli /effort extra-level multiline payload header gating', () => {
+  it('accepts multiline /effort (auto|none|ultracode) strictly for qodercli and rejects them on other CLIs', () => {
+    for (const level of ['auto', 'none', 'ultracode'] as const) {
+      const multiline = `/effort ${level}\n检查构建状态\n/literal-line`;
+      const qoderDecision = classifySlash({
+        text: multiline,
+        context: 'thread',
+        phase: 'running',
+        cliId: 'qodercli',
+        passthrough: new Set(),
+        coldStartPassthrough: new Set(),
+        senderIsBot: false,
+        acceptSlashFromBots: true,
+      });
+      expect(parseSlashCommandInvocation(multiline, 'qodercli')).toEqual({
+        cmd: '/effort',
+        content: multiline,
+      });
+      expect(qoderDecision).toEqual({
+        kind: 'daemon',
+        cmd: '/effort',
+        content: multiline,
+        sessionPolicy: 'existing_only',
+      });
+
+      for (const otherCli of [undefined, 'codex', 'codex-app', 'atomcode', 'claude-code', 'antigravity'] as const) {
+        expect(parseSlashCommandInvocation(multiline, otherCli), `${String(otherCli)} /effort ${level}`).toBeNull();
+      }
+
+      for (const cfg of PASSTHROUGH_CONFIGS.filter(c => c.cliId !== 'qodercli')) {
+        const otherDecision = classifySlash({
+          text: multiline,
+          context: 'thread',
+          phase: 'dormant',
+          cliId: cfg.cliId,
+          passthrough: cfg.passthrough,
+          coldStartPassthrough: cfg.coldStart,
+          senderIsBot: false,
+          acceptSlashFromBots: true,
+        });
+        expect(otherDecision, `${cfg.name} /effort ${level}`).toEqual({ kind: 'forward', reason: 'discussion' });
+      }
+    }
+
+    // Codex's `ultra` is not a Qoder effort level, so multiline `/effort ultra` is rejected for qodercli
+    // while still accepted for codex / codex-app.
+    expect(classifySlash({
+      text: '/effort ultra\ncheck',
+      context: 'thread',
+      phase: 'running',
+      cliId: 'qodercli',
+      passthrough: new Set(),
+      coldStartPassthrough: new Set(),
+      senderIsBot: false,
+      acceptSlashFromBots: true,
+    })).toEqual({ kind: 'forward', reason: 'discussion' });
+
+    expect(classifySlash({
+      text: '/effort ultra\ncheck',
+      context: 'thread',
+      phase: 'running',
+      cliId: 'codex-app',
+      passthrough: new Set(),
+      coldStartPassthrough: new Set(),
+      senderIsBot: false,
+      acceptSlashFromBots: true,
+    })).toEqual({
+      kind: 'daemon',
+      cmd: '/effort',
+      content: '/effort ultra\ncheck',
+      sessionPolicy: 'existing_only',
+    });
+  });
+});
+
+
+describe('OnlyLoops local session commands', () => {
+  it.each(['/new', '/clear', '/model', '/model group/model-b'])('claims %s only for OnlyLoops', text => {
+    for (const context of ['new-topic', 'thread'] as const) {
+      const input: SlashRouteInput = { text, context, phase: 'ready', cliId: 'onlyloops',
+        senderIsBot: false, acceptSlashFromBots: false, passthrough: new Set(['/compact']), coldStartPassthrough: new Set() };
+      expect(classifySlash(input)).toMatchObject({ kind: 'daemon', sessionPolicy: 'existing_only' });
+      expect(classifySlash({ ...input, cliId: 'codex', passthrough: BUILTIN })).toMatchObject({ kind: 'passthrough' });
+      expect(classifySlash({ ...input, cliId: 'codex-app' })).toMatchObject({ kind: 'forward' });
     }
   });
 });

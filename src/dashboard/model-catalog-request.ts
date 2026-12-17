@@ -2,7 +2,7 @@ import { getBot, loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { botOneShotProbeEnv } from '../core/session-env-resolve.js';
 import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { credentialSourceForcesBotHome } from '../services/cli-credential-source.js';
-import { runtimeExecutableForBotSelection } from '../services/model-catalog.js';
+import { runtimeExecutableForBotSelection, type DetectModelsOptions } from '../services/model-catalog.js';
 import { parseLauncherCommand } from '../core/cli-launcher-command.js';
 import { isRemoteBackendType } from '../core/persistent-backend.js';
 import {
@@ -12,6 +12,7 @@ import {
 } from '../setup/cli-selection.js';
 
 export interface ModelCatalogProbeContext {
+  readonly dshProfile?: string;
   cliId: ReturnType<typeof resolveCliSelection>['cliId'];
   runtimeExecutable: string | undefined;
   runtimeContext: string | undefined;
@@ -95,6 +96,7 @@ export function modelCatalogProbeContext(
   return {
     cliId,
     runtimeExecutable,
+    ...(runtimeApplies && cliId === 'dsh' ? { dshProfile: botConfig.dshProfile } : {}),
     // configDir 参与身份：同一 CLI 的不同 profile 是不同账户，缓存不能混。
     runtimeContext: runtimeApplies
       ? `${botConfig.larkAppId}:${cliId}:${runtimeExecutable ?? 'default'}${configDir ? `:${configDir}` : ''}`
@@ -179,4 +181,29 @@ export function resolveDashboardProbeBotConfig(
  */
 export function dashboardHostProbeBaseEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return botOneShotProbeEnv(baseEnv, {}).env;
+}
+
+/**
+ * Translate a {@link ModelCatalogProbeContext} into the fail-closed options
+ * passed to `buildModelChoicesResponse`. Keeping the launch-shape safety veto
+ * (`skipRuntimeProbe: !probeContext.canProbe`) separate from the underlying
+ * adapter's `supportsModelDiscovery` ensures gateway probes (such as TTADK or
+ * Aiden) never borrow the host environment when a Bot's saved launch shape
+ * does not match the requested selection.
+ */
+export function dashboardModelCatalogProbeOptions(
+  probeContext: ModelCatalogProbeContext,
+  extra: Omit<DetectModelsOptions, 'skipRuntimeProbe' | 'requireRuntimeCatalog' | 'runtimeContext' | 'probeEnv' | 'probeSettingsEnv' | 'probeConfigDir' | 'runtimeExecutable'> = {},
+): DetectModelsOptions {
+  return {
+    ...extra,
+    skipRuntimeProbe: !probeContext.canProbe,
+    requireRuntimeCatalog: probeContext.requireRuntimeCatalog,
+    runtimeContext: probeContext.runtimeContext,
+    probeEnv: probeContext.probeEnv,
+    probeSettingsEnv: probeContext.probeSettingsEnv,
+    probeConfigDir: probeContext.configDir,
+    ...(probeContext.dshProfile ? { dshProfile: probeContext.dshProfile } : {}),
+    runtimeExecutable: probeContext.runtimeExecutable,
+  };
 }

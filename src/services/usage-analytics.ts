@@ -73,7 +73,7 @@ type RecordDelta = AttributedPart & {
   models?: Array<ModelTokenUsage & { costCny: number | null; provider: string }>;
 };
 
-type LedgerControlRecord = 'ownership' | 'reset';
+type LedgerControlRecord = 'ownership' | 'reset' | 'checkpoint';
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
@@ -87,7 +87,7 @@ function optionalShortString(value: unknown): string | null {
 function normalizeRecord(raw: unknown): RecordDelta | LedgerControlRecord | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
-  if (r.kind === 'ownership' || r.kind === 'reset') return r.kind;
+  if (r.kind === 'ownership' || r.kind === 'reset' || r.kind === 'checkpoint') return r.kind;
   if (r.kind !== undefined || (r.v !== 1 && r.v !== 2)
     || typeof r.recordId !== 'string' || !r.recordId || r.recordId.length > 256
     || typeof r.sessionId !== 'string' || !r.sessionId
@@ -238,9 +238,15 @@ function resolveCandidateDirs(options: { ledgerDir?: string; ledgerDirs?: readon
   return dirs;
 }
 
+/** Validated, time-filtered, deduplicated ledger settlement sample. Not an
+ * upstream model request: one delta may aggregate several calls. */
+export interface UsageLedgerSample {
+ recordId:string;ts:number;sessionId:string;bot:string;model:string;
+ inputTokens:number;outputTokens:number;cacheReadTokens:number;cacheCreateTokens:number;costCny:number|null;
+}
 export async function queryUsageLedger(
   queryInput: UsageQuery,
-  options: { ledgerDir?: string; ledgerDirs?: readonly string[]; now?: Date } = {},
+  options: { ledgerDir?: string; ledgerDirs?: readonly string[]; now?: Date; onSample?:(sample:UsageLedgerSample)=>void } = {},
 ): Promise<UsageReport> {
   const query = validateUsageQuery(queryInput);
   const from = instant(query.from), to = instant(query.to);
@@ -321,7 +327,7 @@ export async function queryUsageLedger(
         let raw: unknown;
         try { raw = JSON.parse(line); } catch { report.coverage.invalidRecords++; continue; }
         const delta = normalizeRecord(raw);
-        if (delta === 'ownership' || delta === 'reset') continue;
+        if (delta === 'ownership' || delta === 'reset' || delta === 'checkpoint') continue;
         if (!delta) { report.coverage.invalidRecords++; continue; }
         if (delta.ts < from || delta.ts >= to) continue;
         if (delta.ts > snapshotAt) { report.coverage.futureRecords++; continue; }
@@ -347,6 +353,8 @@ export async function queryUsageLedger(
           : attributed;
         if (matchedParts.length === 0) continue;
         const selected = matchedParts.length === attributed.length ? delta : combineParts(delta, matchedParts);
+        options.onSample?.({recordId:selected.recordId,ts:selected.ts,sessionId:selected.sessionId,bot:selected.bot,model:selected.model,
+          inputTokens:selected.inputTokens,outputTokens:selected.outputTokens,cacheReadTokens:selected.cacheReadTokens,cacheCreateTokens:selected.cacheCreateTokens,costCny:selected.costCny});
         add(report.summary, selected);
         metrics.add(selected);
         add(group(trend, dateBucket(formatter, delta.ts)), selected);

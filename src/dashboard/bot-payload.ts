@@ -6,11 +6,12 @@ function oncallImprovementConfig(raw: unknown): OncallSelfImprovementConfig | nu
 }
 import { defaultSummaryRangePrefs, summaryRangeFromLegacyContentTriggers } from '../services/summary-range-store.js';
 import { selectionKeyForBot } from '../setup/cli-selection.js';
-import { normalizeReplyFooter } from '../services/reply-footer.js';
+import { normalizeReplyFooter, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { readReactionEmoji } from '../core/reaction-emoji.js';
-import { normalizeUsageDisplay, normalizeCotEnabled, type BotConfig } from '../bot-registry.js';
+import { DEFAULT_COST_DISPLAY, normalizeCostDisplay, normalizeUsageDisplay, normalizeCotEnabled, type BotConfig, type CostDisplayMode } from '../bot-registry.js';
 import { normalizeHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from '../im/lark/streaming-card-buttons.js';
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
+import { normalizeHerdrBackendConfig, type HerdrBackendConfig } from '../adapters/backend/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
 import { GRANT_DURATION_OPTIONS } from '../services/grant-policy.js';
 import { normalizeSparseReplyStyleConfig } from './reply-style.js';
@@ -24,10 +25,22 @@ import { normalizeSessionTagConfig } from '../services/session-tag-config-valida
 import { normalizeEnvPolicy, type EnvPolicy } from '../core/env-policy.js';
 import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
 import { readGlobalConfig } from '../global-config.js';
+import { resolveBotToBotSerialInput } from '../core/bot-to-bot-serial-input.js';
+import { resolveBotLoopBreaker } from '../core/bot-loop-breaker-config.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
+import { replyCardRecapDefaultOn, resolveReplyCardRecap } from '../services/reply-card-recap-policy.js';
 import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
+import { normalizeSuperAgentConfig } from '../core/superagent/model.js';
 import { normalizeSessionOwnerReminderConfig } from '../core/session-owner-reminder.js';
 import type { SessionOwnerReminderConfig } from '../core/session-owner-reminder-config.js';
+import {
+  normalizeQoderPermissionMode,
+  type QoderPermissionMode,
+} from '../services/qoder-permission-mode.js';
+import {
+  normalizeCompiledWikiConfig,
+  type CompiledWikiConfig,
+} from '../core/wiki/index.js';
 
 /** Shared parser so a malformed payload can't reach the selector half-shaped;
  *  anything invalid degrades to the registry default (`inherit`). */
@@ -46,6 +59,10 @@ export interface DashboardBotDescriptor {
   /** 租户品牌（bots.json 的 BotConfig.brand）。决定飞书后台深链 host。
    *  缺省 → 前端 normalizeBrand 兜底 feishu，向后兼容旧 payload。 */
   brand?: string;
+  /** Private Bot Defaults only: controls hosted-to-direct recovery UI without exposing credentialRef. */
+  transportMode?: 'direct' | 'hosted';
+  /** A one-way direct handoff needs retry; never expose its operation/credential metadata. */
+  revertDirectPending?: boolean;
   cliRuntime?: CliRuntimeConfig;
   /** Legacy executable override. Private Bot Defaults payload only. */
   cliPathOverride?: string;
@@ -63,10 +80,20 @@ export interface DashboardBotDescriptor {
   turnTimeoutMs?: number;
   /** dsh runtime variant ('official' | 'tui'); dashboard exposes it for the dsh CLI only. */
   dshRuntime?: 'official' | 'tui' | null;
+  /** Qoder CLI startup permission mode; dashboard exposes it for qodercli only. */
+  qoderPermissionMode?: QoderPermissionMode | null;
+  /** When true, CLI approval/sandbox bypass flags (and Qoder 'yolo') are forbidden. */
+  disableCliBypass?: boolean;
   /** dsh profile name; dashboard exposes it for the dsh CLI only. */
   dshProfile?: string | null;
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR). */
   cliConfigDir?: string | null;
+  /** Saved zero-injection mode from bots.json; offline recovery rows rely on it
+   *  because the daemon oncall payload (`j`) is unavailable. */
+  promptInjection?: 'none' | 'default';
+  /** Saved Compiled Wiki L1 index configuration from bots.json (private admin
+   *  Bot Defaults payload only — never emitted on summary/status projections). */
+  compiledWiki?: CompiledWikiConfig;
 }
 
 /**
@@ -157,12 +184,36 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     ? j.codexRpcInputDefault : readGlobalConfig().dashboard?.codexRpcInput === true;
   const auto = j && Object.prototype.hasOwnProperty.call(j, 'traexAutoModel') ? j.traexAutoModel : bot.traexAutoModel;
   const rpcCliId = j?.cliId ?? bot.cliId;
+  const recapCfg = {
+    cliId: rpcCliId,
+    sandbox: j?.sandbox,
+    readIsolation: j?.readIsolation,
+    credentialsSourceDir: j?.credentialsSourceDir,
+    replyCardRecap: j?.replyCardRecap,
+  };
+  const resolvedDisableCliBypass = j && Object.prototype.hasOwnProperty.call(j, 'disableCliBypass')
+    ? j.disableCliBypass === true
+    : bot.disableCliBypass === true;
+  const resolvedQoderPermissionMode = j && Object.prototype.hasOwnProperty.call(j, 'qoderPermissionMode')
+    ? (normalizeQoderPermissionMode(j.qoderPermissionMode) ?? null)
+    : (normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? null);
+  // Daemon oncall value wins when present; error/offline rows have no usable `j`,
+  // so fall back to the saved bots.json mode. Computed once and placed in `base`
+  // so the `error` early-return (IPC non-2xx / fetch throw) carries it too.
+  const resolvedPromptInjection: 'none' | 'default' = j?.promptInjection === 'none' || j?.promptInjection === 'default'
+    ? j.promptInjection
+    : bot.promptInjection === 'none' ? 'none' : 'default';
+  const resolvedCompiledWiki: CompiledWikiConfig | null = j && Object.prototype.hasOwnProperty.call(j, 'compiledWiki')
+    ? (normalizeCompiledWikiConfig(j.compiledWiki) ?? null)
+    : (normalizeCompiledWikiConfig(bot.compiledWiki) ?? null);
   const base = {
     larkAppId: bot.larkAppId,
     botName: bot.botName,
     apiOnly: bot.apiOnly === true || j?.apiOnly === true,
     ...(bot.cliId ? { cliId: bot.cliId } : {}),
     ...(bot.brand ? { brand: bot.brand } : {}),
+    ...(bot.transportMode ? { transportMode: bot.transportMode } : {}),
+    ...(bot.revertDirectPending === true ? { revertDirectPending: true } : {}),
     ...(bot.cliRuntime ? { cliRuntime: bot.cliRuntime } : {}),
     ...(bot.cliPathOverride ? { cliPathOverride: bot.cliPathOverride } : {}),
     ...(bot.wrapperCli ? { wrapperCli: bot.wrapperCli } : {}),
@@ -186,6 +237,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     ...(bot.nativeSubagentRuntime ? { nativeSubagentRuntime: bot.nativeSubagentRuntime } : {}),
     ...(typeof bot.turnTimeoutMs === 'number' ? { turnTimeoutMs: bot.turnTimeoutMs } : {}),
     ...(bot.dshRuntime ? { dshRuntime: bot.dshRuntime } : {}),
+    ...(resolvedQoderPermissionMode ? { qoderPermissionMode: resolvedQoderPermissionMode } : {}),
+    ...(resolvedDisableCliBypass ? { disableCliBypass: true } : {}),
     ...(bot.dshProfile ? { dshProfile: bot.dshProfile } : {}),
     ...(bot.cliConfigDir ? { cliConfigDir: bot.cliConfigDir } : {}),
     // 「修改 CLI」下拉的当前选中项（cliId+wrapperCli → 选择键），wrapper 网关形态
@@ -193,6 +246,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // cliId、丢失 wrapper 语义（重载后下拉复位、再保存会把 wrapper 剥掉）。
     ...(bot.cliId ? { agentSelectionKey: selectionKeyForBot(bot.cliId, bot.wrapperCli, bot.cliLaunchMode) } : {}),
     online: true,
+    promptInjection: resolvedPromptInjection,
+    compiledWiki: resolvedCompiledWiki,
   };
   if (error) return { ...base, error };
   return {
@@ -214,6 +269,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // 克隆弹窗要用它判断源 Bot 是哪种目录形态，才能预填出与克隆结果一致的表单。
     workingDir: typeof j?.workingDir === 'string' ? j.workingDir : null,
     defaultWorkingDirAutoWorktree: j?.defaultWorkingDirAutoWorktree === true,
+    defaultWorkingDirAutoWorktreeNotify: j?.defaultWorkingDirAutoWorktreeNotify !== false,
     // Older daemons omit these fields: preserve unknown so modified-only can fail open.
     commandTriggersConfigured: typeof j?.commandTriggersConfigured === 'boolean' ? j.commandTriggersConfigured : undefined,
     blockedUsersConfigured: typeof j?.blockedUsersConfigured === 'boolean' ? j.blockedUsersConfigured : undefined,
@@ -278,6 +334,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     showReplyTiming: j?.showReplyTiming === true,
     usageDisplay: normalizeUsageDisplay(j ?? {}),
     showUsageQuota: j?.showUsageQuota !== false,
+    costDisplay: normalizeCostDisplay(j ?? {}),
+    costDisplaySupported: j?.costDisplaySupported === true,
     usageSupported: j?.usageSupported === true,
     usageQuotaSupported: typeof j?.usageQuotaSupported === 'boolean' ? j.usageQuotaSupported : undefined,
     disableStreamingCard: j?.disableStreamingCard === true || j?.replyCardMode === 'final-only',
@@ -293,6 +351,9 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     receivedReactionEmoji: j?.receivedReactionEmoji === undefined ? undefined : readReactionEmoji(j.receivedReactionEmoji),
     doneReactionEmoji: j?.doneReactionEmoji === undefined ? undefined : readReactionEmoji(j.doneReactionEmoji),
     suppressResumeSuccessNotice: j?.suppressResumeSuccessNotice === true,
+    hideClosedCardWorkingDir: j?.hideClosedCardWorkingDir === true,
+    hideClosedCardResumeCommand: j?.hideClosedCardResumeCommand === true,
+    cardVisibilityWritePending: typeof j?.cardVisibilityWritePending === 'boolean' ? j.cardVisibilityWritePending : undefined,
     codexAppCleanInput: j?.codexAppCleanInput === true,
     codexBrowser: j?.codexBrowser === true
       || (typeof j?.codexBrowser === 'object' && j.codexBrowser?.enabled === true),
@@ -303,8 +364,12 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     foldBackgroundUpdates: j?.foldBackgroundUpdates === true,
     privateCard: j?.privateCard === true,
     replyCardActions: j?.replyCardActions === true,
-    replyCardNextStep: j?.replyCardNextStep === true,
-    replyCardRecap: j?.replyCardRecap === true,
+    // Next step defaults ON everywhere. Recap preserves the legacy opt-in
+    // default for isolated sessions; the daemon supplies both resolved values.
+    replyCardNextStep: j?.replyCardNextStep !== false,
+    replyCardRecap: resolveReplyCardRecap(recapCfg),
+    replyCardRecapDefault: typeof j?.replyCardRecapDefault === 'boolean'
+      ? j.replyCardRecapDefault : replyCardRecapDefaultOn(recapCfg),
     taskProgressInCard: typeof j?.taskProgressInCard === 'boolean' ? j.taskProgressInCard : null,
     taskProgressInCardDefault: readGlobalConfig().dashboard?.taskProgressInCard === true,
     taskProgressMinSteps: typeof j?.taskProgressMinSteps === 'number'
@@ -313,7 +378,16 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       ? Math.round(j.taskProgressMinSteps)
       : null,
     taskProgressMinStepsDefault: readGlobalConfig().dashboard?.taskProgressMinSteps ?? 3,
+    // Tri-state bot-to-bot serial queue: explicit per-bot boolean or null
+    // (inherit); the default shown in the inherit option is the resolved
+    // global effective value (global key absent ⇒ ON).
+    botToBotSerialInput: typeof j?.botToBotSerialInput === 'boolean' ? j.botToBotSerialInput : null,
+    botToBotSerialInputDefault: resolveBotToBotSerialInput(undefined, readGlobalConfig()),
+    // Resolved inherited value for the per-bot breaker control (global config +
+    // env + built-in default); the editor shows this when the bot has no override.
+    botLoopBreakerDefault: resolveBotLoopBreaker({ global: readGlobalConfig().botLoopBreaker }),
     cotEnabled: normalizeCotEnabled(j),
+    cotShowThinking: j?.cotShowThinking !== false,
     replyCardShowTools: j?.replyCardShowTools !== false,
     replyCardNativeCot: j?.replyCardNativeCot === true,
     senderTag: j?.senderTag !== false,
@@ -359,10 +433,16 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       return parsed.ok ? parsed.value : null;
     })(),
     oncallSelfImprovement: oncallImprovementConfig(j?.oncallSelfImprovement),
+    superAgent: (() => {
+      const parsed = normalizeSuperAgentConfig(j?.superAgent);
+      return parsed.ok ? parsed.value : null;
+    })(),
     ownerGroupFollow: j?.ownerGroupFollow && typeof j.ownerGroupFollow === 'object' ? j.ownerGroupFollow : null,
     noProgressNotify: j?.noProgressNotify && typeof j.noProgressNotify === 'object' ? j.noProgressNotify : null,
+    executionConcurrency: j?.executionConcurrency && typeof j.executionConcurrency === 'object' ? j.executionConcurrency : null,
     promptCache: j?.promptCache && typeof j.promptCache === 'object' ? j.promptCache : null,
     providerRecovery: j?.providerRecovery && typeof j.providerRecovery === 'object' ? j.providerRecovery : null,
+    botLoopBreaker: j?.botLoopBreaker && typeof j.botLoopBreaker === 'object' ? j.botLoopBreaker : null,
     restrictGrantCommands: j?.restrictGrantCommands === true,
     autoGrantRequestCards: j?.autoGrantRequestCards !== false,
     p2pOpen: j?.p2pOpen === true,
@@ -385,7 +465,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     envelopeInjection: 'auto',
     topicUnavailablePolicy: j?.topicUnavailablePolicy === 'stop' ? 'stop' : 'legacy',
     replyDelivery: j?.replyDelivery === 'transcript' ? 'transcript' : 'send',
-    promptInjection: j?.promptInjection === 'none' ? 'none' : 'default',
+    promptInjection: resolvedPromptInjection,
     replyDeliveryDefault: j?.replyDeliveryDefault === 'transcript' ? 'transcript' : 'send',
     replyDeliverySupported: j?.replyDeliverySupported === true,
     codexAuthSync: j?.codexAuthSync === 'isolated' ? 'isolated' : 'shared',
@@ -400,6 +480,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // form state as a half-shaped policy the toggle would misrender.
     triggerUserAuth: normalizeTriggerUserAuthForClient(j?.triggerUserAuth),
     larkToolBinding: j?.larkToolBinding !== false,
+    larkBotDocumentDelivery: j?.larkBotDocumentDelivery === true,
     larkUserOwnerFallback: j?.larkUserOwnerFallback !== false,
     autoAvoidApproval: j?.autoAvoidApproval !== false,
     skillInjection: (j?.skillInjection === 'global' || j?.skillInjection === 'prompt' || j?.skillInjection === 'off') ? j.skillInjection : null,
@@ -447,47 +528,78 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
  * normalization. `larkToolBinding` in particular is default-on, so an explicit
  * `false` dropped here renders a disabled binding back as enabled.
  */
-export function sparseOverridesFromRawBotConfig(rawEntry: any): {
+export function sparseOverridesFromRawBotConfig(rawEntry: any): ReplyFooterPreferences & {
+  defaultWorkingDirAutoWorktreeNotify: boolean;
   quotaFallbackBot: any;
   autoInviteOwnerOnGroupAdd: any;
   apiOnly: boolean;
   larkToolBinding: boolean | undefined;
+  larkBotDocumentDelivery: boolean | undefined;
   larkUserOwnerFallback: boolean | undefined;
   autoAvoidApproval: boolean | undefined;
   allowArbitraryMention: boolean;
   autoApprovePermissionRequests: boolean | undefined;
+  disableStreamingCard: boolean;
+  costDisplay: CostDisplayMode | undefined;
+  replyCardMode: 'legacy' | 'unified';
+  replyCardRecap: boolean;
+  replyCardRecapDefault: boolean;
   streamingCardFoldedLayout: boolean | undefined;
   streamingCardAutoTitle: boolean | undefined;
+  cotShowThinking: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
+  hideClosedCardWorkingDir: boolean | undefined;
+  hideClosedCardResumeCommand: boolean | undefined;
   askOptionLayout: any;
   trustSameOwnerBots: boolean | undefined;
   grantDelegateBots: string[] | undefined;
   archiveCodex: boolean | undefined;
   taskProgressInCard: boolean | undefined;
   taskProgressMinSteps: number | undefined;
+  botToBotSerialInput: boolean | undefined;
+  botLoopBreaker: { enabled?: boolean; limit?: number } | null;
   taskRouting: unknown;
   oncallSelfImprovement: OncallSelfImprovementConfig | null;
+  superAgent: unknown;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
   sessionTag: ReturnType<typeof normalizeSessionTagConfig> | null;
+  compiledWiki: CompiledWikiConfig | null;
+  herdr: HerdrBackendConfig | null;
 } {
   return {
+    ...normalizeReplyFooter(rawEntry),
+    defaultWorkingDirAutoWorktreeNotify: rawEntry?.defaultWorkingDirAutoWorktreeNotify !== false,
     quotaFallbackBot: rawEntry?.quotaFallbackBot,
     autoInviteOwnerOnGroupAdd: rawEntry?.autoInviteOwnerOnGroupAdd,
     apiOnly: rawEntry?.apiOnly === true,
     larkToolBinding: typeof rawEntry?.larkToolBinding === 'boolean' ? rawEntry.larkToolBinding : undefined,
+    larkBotDocumentDelivery: typeof rawEntry?.larkBotDocumentDelivery === 'boolean' ? rawEntry.larkBotDocumentDelivery : undefined,
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的主人回退显示成开启。
     larkUserOwnerFallback: typeof rawEntry?.larkUserOwnerFallback === 'boolean' ? rawEntry.larkUserOwnerFallback : undefined,
     autoAvoidApproval: typeof rawEntry?.autoAvoidApproval === 'boolean' ? rawEntry.autoAvoidApproval : undefined,
     allowArbitraryMention: rawEntry?.allowArbitraryMention === true,
     autoApprovePermissionRequests: typeof rawEntry?.autoApprovePermissionRequests === 'boolean'
       ? rawEntry.autoApprovePermissionRequests : undefined,
+    // The privacy controls depend on this master switch, including offline
+    // rows. Match the loader's migration of the retired final-only mode.
+    disableStreamingCard: rawEntry?.disableStreamingCard === true || rawEntry?.replyCardMode === 'final-only',
+    costDisplay: normalizeCostDisplay(rawEntry ?? {}) === DEFAULT_COST_DISPLAY
+      ? undefined
+      : normalizeCostDisplay(rawEntry ?? {}),
+    replyCardMode: rawEntry?.replyCardMode === 'unified' || rawEntry?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
+    // Offline rows need the same context-dependent effective/default pair as
+    // the live daemon, including a preserved isolated explicit true.
+    replyCardRecap: resolveReplyCardRecap(rawEntry ?? {}),
+    replyCardRecapDefault: replyCardRecapDefaultOn(rawEntry ?? {}),
     streamingCardFoldedLayout: typeof rawEntry?.streamingCardFoldedLayout === 'boolean'
       ? rawEntry.streamingCardFoldedLayout : undefined,
     streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
       ? rawEntry.streamingCardAutoTitle : undefined,
+    cotShowThinking: typeof rawEntry?.cotShowThinking === 'boolean'
+      ? rawEntry.cotShowThinking : undefined,
     foldBackgroundUpdates: typeof rawEntry?.foldBackgroundUpdates === 'boolean'
       ? rawEntry.foldBackgroundUpdates : undefined,
     // 静默恢复回执是默认关的 opt-in 布尔：离线稀疏聚合必须原样带回，否则已保存的 true
@@ -496,6 +608,10 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       ? rawEntry.suppressResumeSuccessNotice : undefined,
     receivedReactionEmoji: readReactionEmoji(rawEntry?.receivedReactionEmoji),
     doneReactionEmoji: readReactionEmoji(rawEntry?.doneReactionEmoji),
+    hideClosedCardWorkingDir: typeof rawEntry?.hideClosedCardWorkingDir === 'boolean'
+      ? rawEntry.hideClosedCardWorkingDir : undefined,
+    hideClosedCardResumeCommand: typeof rawEntry?.hideClosedCardResumeCommand === 'boolean'
+      ? rawEntry.hideClosedCardResumeCommand : undefined,
     askOptionLayout: rawEntry?.askOptionLayout,
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的同机信任显示成开启。
     trustSameOwnerBots: typeof rawEntry?.trustSameOwnerBots === 'boolean' ? rawEntry.trustSameOwnerBots : undefined,
@@ -511,19 +627,33 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       && rawEntry.taskProgressMinSteps >= 2 && rawEntry.taskProgressMinSteps <= 10
       ? Math.round(rawEntry.taskProgressMinSteps)
       : undefined,
+    // 离线 bot 也原样带回显式三态值（true/false）；缺省/非法不带，按跟随全局显示。
+    botToBotSerialInput: typeof rawEntry?.botToBotSerialInput === 'boolean'
+      ? rawEntry.botToBotSerialInput
+      : undefined,
+    // 离线 bot 也带回已保存的 Bot↔Bot 熔断覆盖，缺省保持 null（跟随全局）。
+    botLoopBreaker: rawEntry?.botLoopBreaker && typeof rawEntry.botLoopBreaker === 'object'
+      ? rawEntry.botLoopBreaker
+      : null,
     // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
     taskRouting: rawEntry?.taskRouting,
     oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),
+    superAgent: rawEntry?.superAgent,
     // 离线 Bot 也带回已保存的主人提醒；缺省/非法值保持 null，由编辑器使用共享默认值。
     sessionOwnerReminder: normalizeSessionOwnerReminderConfig(rawEntry?.sessionOwnerReminder) ?? null,
     sessionTag: normalizeSessionTagConfig(rawEntry?.sessionTag) ?? null,
+    compiledWiki: normalizeCompiledWikiConfig(rawEntry?.compiledWiki) ?? null,
+    // herdr 放置块同样要在 daemon 离线时从 bots.json 带回（#4994）：否则离线恢复行
+    // 会把已保存的放置配置显示成空草稿，用户再保存即覆盖。走与注册表解析同一个归一器，
+    // 手改的非法键/空白在这里被裁掉；缺省或全空 → null（与在线投影的缺省形状一致）。
+    herdr: normalizeHerdrBackendConfig(rawEntry?.herdr) ?? null,
   };
 }
 
 export type ConfiguredBotAgentFields = Partial<Pick<BotConfig,
   'cliRuntime' | 'cliPathOverride' | 'wrapperCli' | 'cliLaunchMode' | 'model'
   | 'modelBackendVariant' | 'reasoningEffort' | 'codexProfile' | 'serviceTier' | 'nativeSubagentRuntime'
-  | 'traexAutoModel' | 'turnTimeoutMs' | 'dshRuntime' | 'dshProfile' | 'cliConfigDir' | 'apiOnly'
+  | 'traexAutoModel' | 'turnTimeoutMs' | 'dshRuntime' | 'dshProfile' | 'qoderPermissionMode' | 'disableCliBypass' | 'cliConfigDir' | 'apiOnly'
 >> & { cliId?: string };
 
 /** Merge registry descriptors with config fallbacks without losing transport identity. */
@@ -551,6 +681,8 @@ export function withConfiguredCliId<T extends { larkAppId: string } & Configured
     turnTimeoutMs: bot.turnTimeoutMs ?? fallback?.turnTimeoutMs,
     dshRuntime: bot.dshRuntime ?? fallback?.dshRuntime,
     dshProfile: bot.dshProfile ?? fallback?.dshProfile,
+    qoderPermissionMode: bot.qoderPermissionMode ?? fallback?.qoderPermissionMode,
+    disableCliBypass: bot.disableCliBypass ?? fallback?.disableCliBypass,
     cliConfigDir: bot.cliConfigDir ?? fallback?.cliConfigDir,
   };
 }
@@ -582,5 +714,12 @@ export function mergeBotOncallFields(d: DashboardBotDescriptor, j: Record<string
     nativeSubagentRuntime: own('nativeSubagentRuntime') ? j.nativeSubagentRuntime ?? undefined : d.nativeSubagentRuntime,
     turnTimeoutMs: typeof j.turnTimeoutMs === 'number' ? j.turnTimeoutMs : d.turnTimeoutMs,
     dshRuntime: (typeof j.dshRuntime === 'string' ? j.dshRuntime : d.dshRuntime) as DashboardBotDescriptor['dshRuntime'],
+    qoderPermissionMode: own('qoderPermissionMode')
+      ? (normalizeQoderPermissionMode(j.qoderPermissionMode) ?? null)
+      : d.qoderPermissionMode,
+    disableCliBypass: own('disableCliBypass') ? j.disableCliBypass === true : d.disableCliBypass,
+    compiledWiki: own('compiledWiki')
+      ? normalizeCompiledWikiConfig(j.compiledWiki)
+      : d.compiledWiki,
   };
 }

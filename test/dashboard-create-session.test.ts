@@ -15,16 +15,17 @@ import type { DaemonSession } from '../src/core/types.js';
 // ── in-memory session store ──────────────────────────────────────────────
 const store = new Map<string, Session>();
 let sessionSeq = 0;
-const assistant = vi.hoisted(() => ({ spawn: { kind: 'off' } as any }));
+const assistant = { spawn: { kind: 'off' } as any };
 vi.mock('../src/core/assistant-spawn.js', () => ({ resolveAssistantSpawn: () => assistant.spawn, assistantMultiUserGroupsOff: () => false }));
 // Group-level directory bindings recorded by /g --dir (created-groups.json).
-const groupDirState = vi.hoisted(() => ({ value: undefined as string | undefined }));
+const groupDirState = { value: undefined as string | undefined };
 vi.mock('../src/services/created-groups-store.js', () => ({
   createdGroupWorkingDir: vi.fn((_chatId: string) => groupDirState.value),
   getCreatedGroup: vi.fn(() => undefined),
   recordCreatedGroup: vi.fn(),
 }));
 vi.mock('../src/services/session-store.js', () => ({
+  hasInternalTaskSessionBinding: (s: Session) => Object.hasOwn(s, 'internalTask'),
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
@@ -73,6 +74,10 @@ vi.mock('../src/im/lark/client.js', () => ({
   getChatMode: vi.fn(async () => 'topic'),
   replyMessage: (...a: any[]) => replyMessageMock(...a),
   deleteMessage: (...a: any[]) => deleteMessageMock(...a),
+  // session-manager resolves multi-user result routes through this export;
+  // ordinary workerless-owner tasks have no route but the argument is read
+  // eagerly, so the mock must expose it even when unused.
+  resolveAllowedUsersWithMap: vi.fn(async () => ({ map: new Map<string, string>(), resolved: [], errored: false })),
   UserTokenMissingError: class extends Error {},
 }));
 
@@ -90,6 +95,8 @@ const findQuarantinedRoutingConflictMock = vi.fn((_key: string, _appId: string):
 const runAutoWorktreeCommitMock = vi.fn(async () => {});
 let activeRegistryMock: Map<string, DaemonSession> | null = null;
 vi.mock('../src/core/worker-pool.js', () => ({
+  reconcileExecutionCapacityBeforeRestore: vi.fn(),
+  resumeExecutionCapacityQueue: vi.fn(),
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: (...a: any[]) => forkWorkerMock(...a),
   settleOfflineReconciledQueuedActivation: vi.fn(),
@@ -146,6 +153,7 @@ vi.mock('../src/bot-registry.js', () => ({
 
 vi.mock('../src/core/dashboard-events.js', () => ({ dashboardEventBus: { publish: vi.fn() } }));
 vi.mock('../src/core/dashboard-rows.js', () => ({
+  bulkDashboardRowOptions: { includeTokenUsage: false, includeTranscriptTodos: false },
   composeRowFromActive: vi.fn((ds: DaemonSession) => ({ sessionId: ds.session.sessionId, queued: !!ds.session.queued })),
   composeRowFromPersistedActive: vi.fn((session: Session) => ({ sessionId: session.sessionId, queued: !!session.queued })),
   setDashboardRestoreFailure: vi.fn(),

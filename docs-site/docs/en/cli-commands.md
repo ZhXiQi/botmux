@@ -286,7 +286,7 @@ botmux autostart status   # Show status
 
 | OS | How it's done |
 |------|------|
-| macOS | `~/Library/LaunchAgents/com.botmux.daemon.plist` (launchd) |
+| macOS | `~/Library/LaunchAgents/com.botmux.daemon.plist` (launchd), plus the crash watchdog `com.botmux.watchdog.plist` |
 | Linux | `~/.config/systemd/user/botmux.service` (user systemd), plus the crash watchdog `botmux-watchdog.timer` |
 | Windows | A per-user scheduled task; falls back to the Startup folder if registering the task is denied |
 
@@ -295,7 +295,9 @@ Keep in mind:
 - **On Linux servers, logging out stops the service.** To keep it running, run `sudo loginctl enable-linger <username>` once.
 - The entry records the current Node (or single-file binary) path. After switching Node versions with nvm / fnm, run `enable` again; `start` / `restart` also detect and refresh it automatically.
 - `enable` / `disable` **only manage start-on-boot; they never start or stop the running daemon**.
-- On Linux, `enable` also turns on `botmux-watchdog.timer`: it checks every 30 seconds and brings the daemon back if it dies unexpectedly; `disable` turns it off too. After you run `botmux stop` on purpose, the watchdog won't bring it back; normal watching resumes on the next `start` / `restart`. `botmux autostart status` shows whether the watchdog is enabled.
+- `enable` also turns on the crash watchdog: `botmux-watchdog.timer` on Linux and `com.botmux.watchdog.plist` on macOS. Both run `botmux __watchdog` every 30 seconds — a no-op while the fleet is healthy, and they bring the daemon back if it dies unexpectedly or is killed externally; `disable` unloads and removes the watchdog too. After you run `botmux stop` on purpose, the watchdog won't bring it back (the `watchdog-stopped` marker is kept); normal watching resumes on the next `start` / `restart`, which clears the marker. `botmux autostart status` shows the watchdog's file and load state.
+- On older macOS installs that only have `com.botmux.daemon.plist`, the first `botmux start` / `botmux restart` after upgrading installs and loads `com.botmux.watchdog.plist` automatically — no need to run `enable` again.
+- On macOS, run `botmux autostart enable` from a **normal terminal**, not from inside an AI/CLI agent session; alternatively run `botmux start` / `botmux restart` once from a normal terminal to trigger the automatic install. When `launchctl bootstrap` is issued from an agent session — including the refresh auto-load on the first `start`/`restart` after upgrading — macOS Background Task Management may attribute the watchdog to that session's app, so force-quitting the app can take the watchdog with it; after logout/login launchd loads it as a proper login item.
 
 ## In-session commands (for the AI)
 
@@ -310,12 +312,18 @@ When run inside a botmux session, these commands detect the current session and 
 | `botmux card stream open/write/finish ...` | Stream text into a custom card with a typewriter effect, and optionally bind the daemon's runtime status to the card. See `botmux card stream --help` for the full flow |
 | `botmux ask buttons --options "a,b" "<question>"` | Send a multiple-choice question as a button card and return the user's choice. `--multi` allows several choices |
 | `botmux ask buttons --questions-file <file>` | Put several questions (choice, text, number, with presets) in one card, submitted once; returns all answers |
-| `botmux ask buttons --answerer <open_id> ...` | Only the given person can submit (this limits who answers; it is not a business approval) |
+| `botmux ask buttons --answerer <open_id> ...` | Only the given person can submit (this limits who answers; it is not a business approval). A text reply in the topic is accepted only from that person too |
+| `botmux ask buttons --json ...` | Print one JSON line: `selected`, `answers`, `by`, `comment` (the text of a reply typed in the topic, possibly several lines), `timedOut`, plus `defaultApplied` with `--timeout-default`. Without `--json`, stdout carries only the option key and is empty for a typed reply |
+| `botmux ask buttons --title <text> --template <color> --body-file <md> ...` | Custom card shell: the title (plain text, up to 60 characters; kept after the answer, only the color changes), the header color (blue / wathet / turquoise / green / yellow / orange / red / carmine / violet / purple / indigo / grey), and Markdown shown above the question (UTF-8, up to 8 KiB; any `<at>` in it is removed, only `--mention` can @ someone; not with `--diff`) |
+| `botmux ask buttons --layout row --options "a,b" ...` | Show the options as one row of buttons at the bottom; a click answers (turns on `--quick`). Single question, single choice only; with 2–4 options of at most 12 characters each, otherwise the card keeps the vertical layout. Not with `--multi` or `--questions-file` |
+| `botmux ask buttons --timeout <seconds> --timeout-default <key> ...` | When nobody answers in time, use this key: stdout still prints the key, but the JSON has `timedOut=true` and `defaultApplied=true`, and the exit code is 125 (a timeout without a default stays 124). The key must be one of `--options`; not with `--timeout 0` or `--multi`. **Callers must check `defaultApplied` or the exit code** to tell a person's choice from a timeout default; do not use an automatic timeout when the default is an action such as approve / release / delete |
+| `botmux ask buttons --no-wait --request-id <id> ...` | Return once the card is registered; after an answer, a timeout (including a default applied) or invalidation, the daemon continues the original session with the result, `defaultApplied` included. Running again with the same arguments and the same `--request-id` returns the recorded result; changed arguments (shell flags included) fail with an identity conflict |
 | `botmux history [--limit N]` | Read the current session's message history (JSON). In a topic it reads the topic; in a regular group, the whole group |
 | `botmux history --scope ambient` | In a topic session, read the group context outside the topic. `--scope` takes `session` / `thread` / `chat` / `ambient` |
 | `botmux history --with-card-json` | Attach the raw structured JSON of each card |
 | `botmux quoted <message_id>` | Read the single quoted message; attachments are downloaded locally |
 | `botmux bots list` | List the bots in the current group (with open_id, for `--mention`) |
+| `botmux bots list --chat-id <oc_xxx>` | Query another group where the current bot is a member; requires the same Feishu transport identity, and open_id remains scoped to the calling app |
 | `botmux bots list --scope team` | Discover opted-in bots from the same team on other machines (by expertise), to create or fill a group |
 | `botmux bots invite --chat <chatId> --team <id> --agent <appId>...` | Add same-team bots, together with their owners, to an existing group; see `botmux bots invite --help` |
 
@@ -404,6 +412,7 @@ See `botmux create-group --help` for every flag, including cross-machine team gr
 | Command | Purpose | See |
 |------|------|------|
 | `botmux voice` | Configure voice summaries and speech recognition | [Voice](/en/voice) |
+| `botmux session-tmp status\|root\|idle-max-days` | Configure session scratch placement and opt-in idle retention | [Global Settings](/en/global-settings#session-tmp) |
 | `botmux plugin ...` | Create, install, and enable plugins | [Plugins](/en/plugins) |
 | `botmux sandbox-network-policy ...` | Configure network access policy for local Linux sessions | [Sandbox](/en/sandbox) |
 | `botmux env-policy get\|set\|unset` | Configure which environment variables bot processes inherit | [bots.json](/en/bots-json) |

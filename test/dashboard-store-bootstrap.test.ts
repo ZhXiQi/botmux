@@ -73,6 +73,16 @@ function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body));
 }
 
+async function freshStore() {
+  const mod = await import('../src/dashboard/web/store.js');
+  const store = new mod.Store();
+  return {
+    ...mod,
+    store,
+    bootstrap: (options: Parameters<typeof mod.bootstrap>[0] = {}) => mod.bootstrap(options, store),
+  };
+}
+
 /** 服务端对 Workbench-only 身份的真实答复：401 + HTML 登录页（不是 JSON）。 */
 function authWallResponse(): Response {
   return new Response(
@@ -85,7 +95,6 @@ function authWallResponse(): Response {
 }
 
 beforeEach(() => {
-  vi.resetModules();
   vi.stubGlobal('EventSource', FakeEventSource);
 });
 
@@ -96,12 +105,34 @@ afterEach(() => {
 });
 
 describe('dashboard store bootstrap', () => {
+  it('syncs the title mode without management access and protects newer events against delayed responses', async () => {
+    const board = deferred<Response>();
+    vi.stubGlobal('fetch', vi.fn(() => board.promise));
+    const { bootstrap, store } = await import('../src/dashboard/web/store.js');
+    const boot = bootstrap({ canReadSchedules: () => false });
+    const events = FakeEventSource.instance!;
+    events.emit('dashboard.sessionTitleMode', { mode: 'summary' });
+    board.resolve(jsonResponse({ sessions: [], sessionTitleMode: 'original' }));
+    await boot;
+    expect(store.getSnapshot().sessionTitleMode).toBe('summary');
+    const revision = store.sessionTitleModeRevision;
+    events.emit('dashboard.sessionTitleMode', { mode: 'original' });
+    events.emit('dashboard.sessionTitleMode', { mode: 'unknown' });
+    store.acceptTitleMode('task', revision);
+    expect(store.getSnapshot().sessionTitleMode).toBe('original');
+    const beforeReconnect = store.sessionTitleModeRevision;
+    store.replaceSessionsSnapshot([], { sessionTitleMode: 'task' });
+    store.acceptTitleMode('summary', beforeReconnect);
+    expect(store.getSnapshot().sessionTitleMode).toBe('task');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('shows and updates sessions while optional schedules hang, then replays schedule races over their snapshot', async () => {
     const schedules = deferred<Response>();
     vi.stubGlobal('fetch', vi.fn((path: string) => path === '/api/sessions?view=board'
       ? Promise.resolve(jsonResponse({ sessions: [{ sessionId: 'ready', status: 'working' }] }))
       : schedules.promise));
-    const { bootstrap, store } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store } = await freshStore();
     const boot = bootstrap();
     const events = FakeEventSource.instance!;
     events.emit('schedule.updated', { id: 'job', patch: { name: 'newer' } });
@@ -131,7 +162,7 @@ describe('dashboard store bootstrap', () => {
         : scheduleResponses.shift()!
     ));
     vi.stubGlobal('fetch', fetchMock);
-    const { bootstrap, store } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store } = await freshStore();
 
     // A buffering reverse proxy can hold `onopen` back indefinitely. The board
     // must still load, so the snapshot request goes out immediately.
@@ -214,7 +245,7 @@ describe('dashboard store bootstrap', () => {
       return Promise.resolve(jsonResponse({ schedules: [] }));
     });
     vi.stubGlobal('fetch', fetchMock);
-    const { bootstrap, store } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store } = await freshStore();
 
     await expect(bootstrap()).rejects.toThrow('snapshot unavailable');
     const events = FakeEventSource.instance;
@@ -254,7 +285,7 @@ describe('dashboard store bootstrap · optional resources cannot sink the sessio
         : Promise.reject(new TypeError('Failed to fetch'));
     });
     vi.stubGlobal('fetch', fetchMock);
-    const { bootstrap, store } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store } = await freshStore();
 
     // bootstrap 必须正常完成：排程是可选资源，不是启动条件。
     await expect(bootstrap()).resolves.toBeUndefined();
@@ -280,7 +311,7 @@ describe('dashboard store bootstrap · optional resources cannot sink the sessio
         : authWallResponse(),
     ));
     vi.stubGlobal('fetch', fetchMock);
-    const { bootstrap, store } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store } = await freshStore();
 
     await bootstrap({ canReadSchedules: () => false });
 
@@ -298,7 +329,7 @@ describe('dashboard store bootstrap · optional resources cannot sink the sessio
         : jsonResponse({ schedules: [{ id: 'sch-1', nextRunAt: '2026-01-01T00:00:00Z' }], timezone: 'Asia/Shanghai' }),
     ));
     vi.stubGlobal('fetch', fetchMock);
-    const { bootstrap, store } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store } = await freshStore();
 
     await bootstrap({ canReadSchedules: () => true });
 
@@ -350,7 +381,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
   it('replaces an OPEN stream that went silent after live heartbeats, re-syncing at once and ignoring the dead one', async () => {
     const fetchMock = okFetch();
     vi.stubGlobal('fetch', fetchMock);
-    const { bootstrap, store, SSE_STALE_MS } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store, SSE_STALE_MS } = await freshStore();
 
     await bootstrap();
     const zombie = FakeEventSource.instances[0];
@@ -385,7 +416,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
 
   it('keeps a stream whose heartbeats keep arriving', async () => {
     vi.stubGlobal('fetch', okFetch());
-    const { bootstrap } = await import('../src/dashboard/web/store.js');
+    const { bootstrap } = await freshStore();
 
     await bootstrap();
     const live = FakeEventSource.instances[0];
@@ -398,7 +429,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
 
   it('never arms the watchdog on a stream that has not delivered a single frame (buffering proxy)', async () => {
     vi.stubGlobal('fetch', okFetch());
-    const { bootstrap } = await import('../src/dashboard/web/store.js');
+    const { bootstrap } = await freshStore();
 
     await bootstrap();
     const buffered = FakeEventSource.instances[0];
@@ -411,7 +442,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
 
   it('does not kill a healthy stream that a proxy flushes in batches', async () => {
     vi.stubGlobal('fetch', okFetch());
-    const { bootstrap } = await import('../src/dashboard/web/store.js');
+    const { bootstrap } = await freshStore();
 
     await bootstrap();
     const batched = FakeEventSource.instances[0];
@@ -429,7 +460,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
 
   it('does not treat a single heartbeat as proof that frames flow in real time', async () => {
     vi.stubGlobal('fetch', okFetch());
-    const { bootstrap } = await import('../src/dashboard/web/store.js');
+    const { bootstrap } = await freshStore();
 
     await bootstrap();
     const held = FakeEventSource.instances[0];
@@ -444,7 +475,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
 
   it('judges realtime delivery by the dashboard\'s own heartbeat, not the daemon heartbeats relayed alongside it', async () => {
     vi.stubGlobal('fetch', okFetch());
-    const { bootstrap, SSE_STALE_MS } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, SSE_STALE_MS } = await freshStore();
 
     await bootstrap();
     const stream = FakeEventSource.instances[0];
@@ -464,7 +495,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
 
   it('makes every replacement stream prove itself instead of inheriting the old stream\'s verdict', async () => {
     vi.stubGlobal('fetch', okFetch());
-    const { bootstrap, SSE_STALE_MS } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, SSE_STALE_MS } = await freshStore();
 
     await bootstrap();
     const zombie = FakeEventSource.instances[0];
@@ -489,7 +520,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
 
   it('makes a native EventSource retry prove itself again on the same object', async () => {
     vi.stubGlobal('fetch', okFetch());
-    const { bootstrap, SSE_STALE_MS } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, SSE_STALE_MS } = await freshStore();
 
     await bootstrap();
     const stream = FakeEventSource.instances[0];
@@ -511,7 +542,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
 
   it('leaves a CONNECTING stream to EventSource\'s own retry', async () => {
     vi.stubGlobal('fetch', okFetch());
-    const { bootstrap } = await import('../src/dashboard/web/store.js');
+    const { bootstrap } = await freshStore();
 
     await bootstrap();
     const retrying = FakeEventSource.instances[0];
@@ -529,7 +560,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
     vi.stubGlobal('document', doc);
     const fetchMock = okFetch();
     vi.stubGlobal('fetch', fetchMock);
-    const { bootstrap, SSE_HIDDEN_SUSPEND_MS } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, SSE_HIDDEN_SUSPEND_MS } = await freshStore();
 
     await bootstrap();
     const first = FakeEventSource.instances[0];
@@ -556,7 +587,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
     const doc = new FakeDocument();
     vi.stubGlobal('document', doc);
     vi.stubGlobal('fetch', okFetch());
-    const { bootstrap, store, SSE_HIDDEN_SUSPEND_MS } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store, SSE_HIDDEN_SUSPEND_MS } = await freshStore();
     const botsChanged = vi.fn();
     store.onBotsChanged(botsChanged);
 
@@ -612,7 +643,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
     const doc = new FakeDocument();
     vi.stubGlobal('document', doc);
     vi.stubGlobal('fetch', okFetch());
-    const { bootstrap, store, SSE_HIDDEN_SUSPEND_MS } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store, SSE_HIDDEN_SUSPEND_MS } = await freshStore();
     const botsChanged = vi.fn();
     store.onBotsChanged(botsChanged);
 
@@ -633,7 +664,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
 
   it('treats a native EventSource retry as recovery for the roster baseline', async () => {
     vi.stubGlobal('fetch', okFetch());
-    const { bootstrap, store } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store } = await freshStore();
     const botsChanged = vi.fn();
     store.onBotsChanged(botsChanged);
 
@@ -653,7 +684,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
     const doc = new FakeDocument();
     vi.stubGlobal('document', doc);
     vi.stubGlobal('fetch', okFetch());
-    const { bootstrap, SSE_HIDDEN_SUSPEND_MS } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, SSE_HIDDEN_SUSPEND_MS } = await freshStore();
 
     await bootstrap();
     const stream = FakeEventSource.instances[0];
@@ -679,7 +710,7 @@ describe('dashboard store bootstrap · /events connection lifetime', () => {
     vi.stubGlobal('document', doc);
     const fetchMock = okFetch();
     vi.stubGlobal('fetch', fetchMock);
-    const { bootstrap, store, SSE_HIDDEN_SUSPEND_MS } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store, SSE_HIDDEN_SUSPEND_MS } = await freshStore();
 
     await bootstrap();
     // 后台打开也照常装好首份快照，只是不长期占着连接。
@@ -700,14 +731,14 @@ describe('closed session history loading', () => {
         : { schedules: [] },
     )));
     vi.stubGlobal('fetch', fetchMock);
-    const { bootstrap, store } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store } = await freshStore();
     await bootstrap();
     expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(['/api/sessions?view=board', '/api/schedules']);
     expect(store.getSnapshot()).toMatchObject({ closedCursor: 'next', closedTotal: 2000 });
   });
 
   it('coalesces page clicks and replays updates for historical rows without overwriting live rows', async () => {
-    const { store } = await import('../src/dashboard/web/store.js');
+    const { store } = await freshStore();
     store.replaceSnapshot([{ sessionId: 'live', status: 'working' }], [], undefined, { closedCursor: 'next' });
     const response = deferred<Response>();
     const fetchMock = vi.fn(() => response.promise);
@@ -729,7 +760,7 @@ describe('closed session history loading', () => {
   });
 
   it('discards an old page after snapshot reconciliation and retries the click once against the new snapshot', async () => {
-    const { store } = await import('../src/dashboard/web/store.js');
+    const { store } = await freshStore();
     store.replaceSnapshot([], [], undefined, { closedCursor: 'old-cursor' });
     const response = deferred<Response>();
     const fetchMock = vi.fn()
@@ -749,7 +780,7 @@ describe('closed session history loading', () => {
   });
 
   it('gives up after one stale retry instead of looping while snapshots keep changing', async () => {
-    const { store } = await import('../src/dashboard/web/store.js');
+    const { store } = await freshStore();
     store.replaceSnapshot([], [], undefined, { closedCursor: 'c0' });
     const pending = [deferred<Response>(), deferred<Response>()];
     const fetchMock = vi.fn().mockReturnValueOnce(pending[0].promise).mockReturnValueOnce(pending[1].promise);
@@ -767,7 +798,7 @@ describe('closed session history loading', () => {
   });
 
   it('keeps already-loaded closed history across a paginated reconcile, letting snapshot rows win', async () => {
-    const { store } = await import('../src/dashboard/web/store.js');
+    const { store } = await freshStore();
     store.replaceSnapshot([{ sessionId: 'live', status: 'working' }], [], undefined, { closedCursor: 'c1', closedTotal: 3 });
     const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({
       sessions: [{ sessionId: 'old-a', status: 'closed' }, { sessionId: 'old-b', status: 'closed', title: 'before' }],
@@ -787,7 +818,7 @@ describe('closed session history loading', () => {
   });
 
   it('keeps paging past pages whose rows are all loaded already, so a click always shows something new', async () => {
-    const { store } = await import('../src/dashboard/web/store.js');
+    const { store } = await freshStore();
     store.replaceSnapshot([{ sessionId: 'dup-1', status: 'closed' }, { sessionId: 'dup-2', status: 'closed' }], [], undefined, { closedCursor: 'p1' });
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ sessions: [{ sessionId: 'dup-1', status: 'closed' }], closedCursor: 'p2' }))
@@ -801,7 +832,7 @@ describe('closed session history loading', () => {
   });
 
   it('does not refetch a deep link the store already holds', async () => {
-    const { store } = await import('../src/dashboard/web/store.js');
+    const { store } = await freshStore();
     store.replaceSnapshot([{ sessionId: 'held', status: 'closed' }], []);
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
@@ -810,7 +841,7 @@ describe('closed session history loading', () => {
   });
 
   it('allows the same deep link to reload in a new snapshot while its old request is pending', async () => {
-    const { store } = await import('../src/dashboard/web/store.js');
+    const { store } = await freshStore();
     store.replaceSnapshot([], []);
     const old = deferred<Response>();
     const fresh = deferred<Response>();
@@ -827,8 +858,77 @@ describe('closed session history loading', () => {
     expect(store.sessions.get('deep')?.status).toBe('working');
   });
 
+  it('refreshes a previously loaded archive row’s snapshot marker without replacing newer session data', async () => {
+    const { store } = await freshStore();
+    const latest = { sessionId: 'archived', status: 'closed', title: 'Live update' };
+    store.replaceSessionsSnapshot([latest], { closedCursor: 'older' });
+    const archive = { ...latest, title: 'Older title' };
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ sessions: [{ ...archive, snapshotStale: true }] }))
+      .mockResolvedValueOnce(jsonResponse({ sessions: [archive] })));
+    await store.searchClosedSessions('first query');
+    expect(store.sessions.get(latest.sessionId)).toMatchObject({ title: 'Live update', snapshotStale: true });
+    await store.searchClosedSessions('second query');
+    expect(store.sessions.get(latest.sessionId)?.title).toBe('Live update');
+    expect(store.sessions.get(latest.sessionId)?.snapshotStale).toBeUndefined();
+  });
+
+  it('keeps the newer freshness marker when an older concurrent page response resolves late (stale late)', async () => {
+    const { store } = await freshStore();
+    store.replaceSessionsSnapshot(
+      [{ sessionId: 'race-stale-late', status: 'closed', title: 'Base' }],
+      { closedCursor: 'race-cursor-1' },
+    );
+    const oldStale = deferred<Response>();
+    const newFresh = deferred<Response>();
+    vi.stubGlobal('fetch', vi.fn()
+      .mockReturnValueOnce(oldStale.promise)
+      .mockReturnValueOnce(newFresh.promise));
+    // Request A starts first (older observation) but is delayed; B starts
+    // second (newer observation) and resolves first.
+    const older = store.searchClosedSessions('race stale late old query');
+    const newer = store.searchClosedSessions('race stale late new query');
+    newFresh.resolve(jsonResponse({
+      sessions: [{ sessionId: 'race-stale-late', status: 'closed', title: 'Base' }],
+    }));
+    await newer;
+    expect(store.sessions.get('race-stale-late')?.snapshotStale).toBeUndefined();
+    oldStale.resolve(jsonResponse({
+      sessions: [{ sessionId: 'race-stale-late', status: 'closed', title: 'Base', snapshotStale: true }],
+    }));
+    await older;
+    // The older response must not overwrite the newer fresh observation.
+    expect(store.sessions.get('race-stale-late')?.snapshotStale).toBeUndefined();
+  });
+
+  it('keeps the newer stale marker when an older concurrent page response resolves late (fresh late)', async () => {
+    const { store } = await freshStore();
+    store.replaceSessionsSnapshot(
+      [{ sessionId: 'race-fresh-late', status: 'closed', title: 'Base' }],
+      { closedCursor: 'race-cursor-2' },
+    );
+    const oldFresh = deferred<Response>();
+    const newStale = deferred<Response>();
+    vi.stubGlobal('fetch', vi.fn()
+      .mockReturnValueOnce(oldFresh.promise)
+      .mockReturnValueOnce(newStale.promise));
+    const older = store.searchClosedSessions('race fresh late old query');
+    const newer = store.searchClosedSessions('race fresh late new query');
+    newStale.resolve(jsonResponse({
+      sessions: [{ sessionId: 'race-fresh-late', status: 'closed', title: 'Base', snapshotStale: true }],
+    }));
+    await newer;
+    expect(store.sessions.get('race-fresh-late')?.snapshotStale).toBe(true);
+    oldFresh.resolve(jsonResponse({
+      sessions: [{ sessionId: 'race-fresh-late', status: 'closed', title: 'Base' }],
+    }));
+    await older;
+    // The older fresh response must not clear the newer stale warning.
+    expect(store.sessions.get('race-fresh-late')?.snapshotStale).toBe(true);
+  });
+
   it('keeps the cursor on failure so retry fetches the same bounded page', async () => {
-    const { store } = await import('../src/dashboard/web/store.js');
+    const { store } = await freshStore();
     store.replaceSnapshot([], [], undefined, { closedCursor: 'retry-cursor' });
     const fetchMock = vi.fn().mockResolvedValueOnce(new Response('', { status: 503 }))
       .mockResolvedValueOnce(jsonResponse({ sessions: [{ sessionId: 'old', status: 'closed' }], closedCursor: null }));
@@ -841,7 +941,7 @@ describe('closed session history loading', () => {
   });
 
   it('loads deep-linked archive rows individually and rejects failed snapshots', async () => {
-    const { store, bootstrap } = await import('../src/dashboard/web/store.js');
+    const { store, bootstrap } = await freshStore();
     const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({ sessions: [{ sessionId: 'deep', status: 'closed' }] }))
       .mockResolvedValueOnce(new Response('{"error":"unavailable"}', { status: 503 }));
     vi.stubGlobal('fetch', fetchMock);
@@ -855,7 +955,7 @@ describe('closed session history loading', () => {
 
 describe('closed session keyword search', () => {
   it('asks the server over the whole archive and merges matches without touching live rows or the page cursor', async () => {
-    const { store } = await import('../src/dashboard/web/store.js');
+    const { store } = await freshStore();
     store.replaceSnapshot([{ sessionId: 'live', status: 'working', title: 'needle live' }], [], undefined, { closedCursor: 'board-cursor', closedTotal: 900 });
     const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({
       sessions: [{ sessionId: 'old-needle', status: 'closed', title: 'needle archive' }, { sessionId: 'live', status: 'closed' }],
@@ -871,7 +971,7 @@ describe('closed session keyword search', () => {
   });
 
   it('skips the request for a blank query or when every closed row is already loaded', async () => {
-    const { store } = await import('../src/dashboard/web/store.js');
+    const { store } = await freshStore();
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
     store.replaceSnapshot([], [], undefined, { closedCursor: 'more', closedTotal: 80 });
@@ -882,7 +982,7 @@ describe('closed session keyword search', () => {
   });
 
   it('sends only queries the server accepts, however the text was typed or pasted', async () => {
-    const { store } = await import('../src/dashboard/web/store.js');
+    const { store } = await freshStore();
     const { selectSessionPage } = await import('../src/dashboard/session-pagination.js');
     store.replaceSnapshot([], [], undefined, { closedCursor: 'more', closedTotal: 80 });
     const fetchMock = vi.fn(async () => jsonResponse({ sessions: [], closedCursor: null }));
@@ -917,7 +1017,7 @@ describe('closed history survives the reconciles a normal visit triggers', () =>
 
   it('a click that races the first-open reconcile still loads a page', async () => {
     vi.stubGlobal('fetch', await serverFetch());
-    const { bootstrap, store } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store } = await freshStore();
     await bootstrap({ canReadSchedules: () => false });
     expect(store.sessions.size).toBe(119);
     FakeEventSource.instances[0].open();
@@ -931,7 +1031,7 @@ describe('closed history survives the reconciles a normal visit triggers', () =>
     vi.stubGlobal('document', doc);
     const fetchMock = await serverFetch();
     vi.stubGlobal('fetch', fetchMock);
-    const { bootstrap, store, SSE_HIDDEN_SUSPEND_MS } = await import('../src/dashboard/web/store.js');
+    const { bootstrap, store, SSE_HIDDEN_SUSPEND_MS } = await freshStore();
     await bootstrap({ canReadSchedules: () => false });
     FakeEventSource.instances[0].open();
     await vi.waitFor(() => expect(fetchMock.mock.calls.filter(([path]) => path === '/api/sessions?view=board')).toHaveLength(2));
@@ -950,5 +1050,41 @@ describe('closed history survives the reconciles a normal visit triggers', () =>
     // The next click continues past what is already on screen instead of re-adding it.
     await store.loadMoreClosedSessions();
     expect(store.sessions.size).toBe(269);
+  });
+});
+
+describe('content search request ownership', () => {
+  it('keeps the newest same-query result and separates an unavailable result in the other surface', async () => {
+    const { Store, contentSearchForQuery } = await freshStore();
+    const requests: Array<{ path: string; reply: ReturnType<typeof deferred<Response>> }> = [];
+    const searchStore = new Store(path => {
+      const reply = deferred<Response>();
+      requests.push({ path, reply });
+      return reply.promise;
+    });
+    const first = searchStore.searchContent('deploy', 'workbench');
+    const middle = searchStore.searchContent('build', 'workbench');
+    const newest = searchStore.searchContent('deploy', 'workbench');
+    const other = searchStore.searchContent('deploy', 'command-palette');
+    expect(requests.map(({ path }) => new URL(path, 'http://localhost').searchParams.get('q')))
+      .toEqual(['deploy', 'build', 'deploy', 'deploy']);
+    const inFlight = searchStore.getSnapshot().contentSearch;
+    const result = { sessionId: 'newest', snippet: 'deployed yesterday', time: null };
+    requests[2].reply.resolve(jsonResponse({ contentSearch: 'ok', contentMatches: [result], sessions: [] }));
+    await newest;
+    requests[3].reply.resolve(new Response(null, { status: 503 }));
+    await other;
+    requests[1].reply.resolve(jsonResponse({ contentSearch: 'unavailable', sessions: [] }));
+    requests[0].reply.resolve(new Response(null, { status: 503 }));
+    await Promise.all([first, middle]);
+
+    const final = searchStore.getSnapshot().contentSearch;
+    expect(contentSearchForQuery(inFlight, 'deploy', 'workbench')?.status).toBe('loading');
+    expect(contentSearchForQuery(final, 'deploy', 'workbench')?.matches.get('newest')).toEqual({
+      snippet: result.snippet, time: null, rank: 0,
+    });
+    expect(contentSearchForQuery(final, 'build', 'workbench')).toBeUndefined();
+    expect(contentSearchForQuery(final, 'deploy', 'command-palette')?.status).toBe('unavailable');
+    expect(requests).toHaveLength(4);
   });
 });

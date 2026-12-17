@@ -1,3 +1,5 @@
+import { validTriggerEnv } from './trigger-env.js';
+
 /** Connector kinds a Trigger request may arrive from. This runtime list is
  *  the single source of truth: TriggerSourceType is derived from it,
  *  validateTriggerRequest rejects every other string, and the turn-origin
@@ -24,6 +26,26 @@ export const RUN_AS_PATTERN = /^(ou_[A-Za-z0-9_-]{1,160}|[^\s@]{1,128}@[^\s@]{1,
 
 /** A tenant-stable Lark `union_id`: `actorUnionId` and the bot's `ownerUnionId`. */
 export const LARK_UNION_ID_PATTERN = /^on_[A-Za-z0-9_-]{1,128}$/;
+
+/** Dashboard→daemon header marking `options.workingDir` as a directory the
+ *  webhook route resolved inside its connector's `target.workingDirRoot`. The
+ *  daemon honours it only on a trusted-host request: the directory is then
+ *  admitted on every webhook route, and a request for an existing session that
+ *  runs in another directory is refused. */
+export const WEBHOOK_WORKING_DIR_HEADER = 'x-botmux-daemon-webhook-working-dir';
+
+export interface DeferredWebhookWorkingDir {
+  deferred: true;
+  /** Current connector root; absent preserves the no-root/event-data behavior on a lease miss. */
+  root?: string;
+  /** Out-of-band raw value for a pre-root lease whose options must stay legacy-shaped. */
+  candidate?: unknown;
+}
+
+/** Trusted Dashboard→daemon directory authority. `true` means the edge already
+ * resolved the directory; the object form asks the daemon to validate the raw
+ * absolute candidate only after its durable idempotency lookup. */
+export type WebhookWorkingDirAuthority = boolean | DeferredWebhookWorkingDir;
 
 export interface TriggerRequest {
   actor?: 'owner';
@@ -112,6 +134,14 @@ export interface TriggerRequest {
      * The wire name predates the native gateway naming and is kept: the gateway
      * persists each frozen request in its state file and replays it on retry. */
     connectorWorkingDirectory?: string;
+    /** A native gateway declares that it shows this turn's `botmux ask` cards
+     * (it polls the turn's native gateway asks). Without it, an ask from the
+     * turn on a native gateway core fails at once as unsupported instead of
+     * waiting for a card nobody shows (a DingTalk gateway, a turn handed over
+     * from another WeCom bot). Not authenticated, like the rest of core-only
+     * `/api/trigger`: it grants nothing — answering an ask still takes the
+     * gateway's credential. Turn-local. */
+    nativeGatewayShowsAsks?: true;
     /** Permit explicit botmux send for messages authorized by this request in the
      * existing real group. The caller determines message content and timing.
      * Final output still returns to the caller. Defaults to false; turn-local.
@@ -159,8 +189,11 @@ export interface TriggerRequest {
      *  fresh-spawn-only semantics as `model`: a request that lands in an
      *  existing session keeps that session's directory. The daemon accepts it
      *  only from trusted-host callers, never on the unauthenticated core-only
-     *  loopback route. */
+     *  loopback route. A webhook directory (WEBHOOK_WORKING_DIR_HEADER) is
+     *  refused for an existing session that runs in another directory. */
     workingDir?: string;
+    /** Environment overrides for a local harness launch submitted by a trusted host. */
+    env?: Record<string, string>;
   };
 }
 
@@ -168,6 +201,8 @@ export type TriggerErrorCode =
   | 'bad_json'
   | 'bad_request'
   | 'actor_not_allowed'
+  | 'trigger_env_not_allowed'
+  | 'trigger_env_mismatch'
   | 'working_dir_not_allowed'
   | 'run_as_not_allowed'
   | 'run_as_unresolved'
@@ -175,9 +210,11 @@ export type TriggerErrorCode =
   | 'owner_mismatch'
   | 'bot_not_found'
   | 'bot_not_in_chat'
+  | 'bot_chat_membership_unverified'
   | 'daemon_offline'
   | 'daemon_upgrade_required'
   | 'dry_run'
+  | 'agent_template_conflict'
   | 'idempotency_conflict'
   | 'invalid_signature'
   | 'chat_not_allowed'
@@ -193,7 +230,11 @@ export type TriggerErrorCode =
   | 'trigger_failed'
   | 'wait_timeout'
   | 'no_output'
-  | 'workflow_trigger_not_implemented';
+  | 'workflow_trigger_not_implemented'
+  | 'replica_draining'
+  | 'replica_draining_no_peer'
+  | 'peer_forward_failed'
+  | 'peer_forward_timeout';
 
 /** Async lifecycle for `GET /api/sessions/:id/trigger-result`.
  *  Programmatic callers (task runners) branch on this instead of ok/action:
@@ -213,6 +254,13 @@ export interface TriggerResponse {
   /** Four-state async lifecycle. Present on trigger-result (async polling)
    *  responses; absent on synchronous turn/workflow dispatch responses. */
   state?: AsyncTriggerState;
+  /** 这一轮被 CLI 折进了哪一轮（Claude `attachment(queued_command)` / codex
+   *  `turn/steer`）。存在时它的输出与宿主轮是同一份，调用方不应再为它单独
+   *  投递一次答复 —— 飞书侧正是这样抑制被吸收轮的回复卡的。
+   *
+   *  与 `steer?: true` 的区别：那个只表示 daemon 转达了授权（best-effort 之前），
+   *  这个是执行后的事实。 */
+  absorbedIntoTurnId?: string;
   /** ISO8601 completion/termination time. Present on completed/failed states. */
   finishedAt?: string;
   target?: {
@@ -309,7 +357,7 @@ export function hasTriggerHostOption(raw: unknown): boolean {
   return Object.hasOwn(raw.options, 'workingDir') && raw.options.workingDir !== undefined;
 }
 
-export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {
+export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false, allowEnv = false): { ok: true; request: TriggerRequest } | { ok: false; status: number; body: TriggerResponse } {
   if (!isRecord(raw)) {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'request body must be an object' } };
   }
@@ -321,8 +369,7 @@ export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false
   }
   if (verifiedUserWebhook && (source.type !== 'webhook' || typeof source.connectorId !== 'string' || !source.connectorId ||
     typeof raw.runAs !== 'string' || hasTriggerActor(raw) || target.kind !== 'turn' || !(target.chatId || target.sessionId) ||
-    envelope.format !== 'botmux.webhook.v1' || envelope.trusted !== false || raw.payloadTrusted !== undefined ||
-    (isRecord(raw.options) && raw.options.workingDir !== undefined))) {
+    envelope.format !== 'botmux.webhook.v1' || envelope.trusted !== false || raw.payloadTrusted !== undefined)) {
     return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'expected a user-bound webhook event for an existing chat or session' } };
   }
   if (hasTriggerActor(raw)) {
@@ -372,6 +419,12 @@ export function validateTriggerRequest(raw: unknown, verifiedUserWebhook = false
     return { ok: false, status: 400, body: { ok: false, errorCode: 'target_required', error: 'target.kind must be turn or workflow' } };
   }
   const options = isRecord(raw.options) ? raw.options : {};
+  if (options.env !== undefined) {
+    if (!allowEnv) return { ok: false, status: 403, body: { ok: false, errorCode: 'trigger_env_not_allowed' } };
+    if (!validTriggerEnv(options.env)) {
+      return { ok: false, status: 400, body: { ok: false, errorCode: 'bad_request', error: 'options.env must be a non-empty map of permitted environment names to strings' } };
+    }
+  }
   // Strict boolean typing for the mode/gate flags. The validator derives these
   // with `=== true` but triggerSessionTurn consumes some with truthiness; a
   // non-boolean (e.g. "false" / 1) would pass a scope gate here yet take a

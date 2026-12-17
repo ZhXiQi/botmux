@@ -49,20 +49,12 @@ import { userSystemdBusEnv } from '../src/core/session-scope.js';
 
 type ShellKindUnderTest = 'bash' | 'zsh' | 'sh' | 'fish';
 
-describe('TraeX runtime and helper environment', () => {
-  it('forwards the current helper, snapshot root and ownership identity to the pane', () => {
-    const out = buildBotmuxEnvAssignments({
-      TRAEX_CODE_MODE_HOST_PATH: '/snapshots/combo-a/traex-code-mode-host',
-      BOTMUX_TRAEX_SNAPSHOT_DIR: '/snapshots',
-      BOTMUX_TRAEX_OCCUPANT_ID: 'occupant-a',
-      BOTMUX_TRAEX_DOMAIN_KEY: 'domain-a',
+describe('per-spawn capability hints reach tmux/zellij panes', () => {
+  it('forwards the Antigravity commentary hint through the injection whitelist', () => {
+    const assignments = buildBotmuxEnvAssignments({
+      BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED: '1',
     });
-    expect(out).toEqual(expect.arrayContaining([
-      'TRAEX_CODE_MODE_HOST_PATH=/snapshots/combo-a/traex-code-mode-host',
-      'BOTMUX_TRAEX_SNAPSHOT_DIR=/snapshots',
-      'BOTMUX_TRAEX_OCCUPANT_ID=occupant-a',
-      'BOTMUX_TRAEX_DOMAIN_KEY=domain-a',
-    ]));
+    expect(assignments).toContain('BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED=1');
   });
 });
 
@@ -267,6 +259,17 @@ describe('buildBotmuxEnvAssignments() — CA bundle', () => {
 
   it('omits SSL_CERT_FILE when the worker resolved none and the operator set none', () => {
     expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(a => a.startsWith('SSL_CERT_FILE='))).toBe(false);
+  });
+});
+
+describe('buildBotmuxEnvAssignments() — agy 1.5.30 unified file storage', () => {
+  it('forwards AGY_CLI_FORCE_FILE_TOKEN_STORAGE per pane when the worker sets it', () => {
+    const out = buildBotmuxEnvAssignments({ AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' });
+    expect(out).toContain('AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1');
+  });
+
+  it('omits AGY_CLI_FORCE_FILE_TOKEN_STORAGE when the worker did not set it', () => {
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(a => a.startsWith('AGY_CLI_FORCE_FILE_TOKEN_STORAGE='))).toBe(false);
   });
 });
 
@@ -1101,7 +1104,9 @@ describe('debug keep-shell wrapper end-to-end', () => {
       const script = buildDebugKeepShellScript('/bin/sh', '/home/u/.botmux/bin');
       // Syntax-check the script in /bin/sh — guards against typos in the
       // template that no test of buildDebugKeepShellScript alone would catch.
-      const syntaxCheck = spawnSync('/bin/sh', ['-n', '-c', script], {
+      // 部分 dash 会执行 -n -c 的命令串，改从标准输入做语法检查，避免在没有参数时执行 shift。
+      const syntaxCheck = spawnSync('/bin/sh', ['-n'], {
+        input: script,
         encoding: 'utf-8',
       });
       expect(syntaxCheck.status).toBe(0);
@@ -1115,13 +1120,15 @@ describe('debug keep-shell wrapper end-to-end', () => {
         ['-c', probeScript, '_',
           tmpdir(),               // $1 cwd
           'BOTMUX=1',              // env injection
-          '/bin/sh', '-c', 'exit 7',  // fake CLI exiting non-zero
+          'OPENCODE_CLI_CONFIG_CONTENT={"highlights":false}',
+          '/bin/sh', '-c', 'echo "$OPENCODE_CLI_CONFIG_CONTENT"; exit 7',
         ],
         { encoding: 'utf-8' },
       );
       expect(result.status).toBe(0);             // wrapper itself succeeds
       expect(result.stderr).toContain('[botmux debug]');
       expect(result.stderr).toContain('status 7'); // surfaced fake CLI exit
+      expect(result.stdout).toContain('{"highlights":false}');
       expect(result.stdout).toContain('PROBE-RAN');
     },
   );

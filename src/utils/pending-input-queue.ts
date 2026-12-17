@@ -5,19 +5,24 @@ import type {
   VcMeetingImTurnOrigin,
 } from '../types.js';
 import { parseScheduledTurnId } from '../core/scheduled-turn-provenance.js';
+import { parseHintTurnId } from '../core/decision-board/hint-turn-id.js';
 import type { Session } from '../types.js';
 import { sameTrustedPrincipal } from '../core/active-turn-authority.js';
 import { isPersonActorTurnId } from '../core/workflow-event-turn.js';
 import type { LinkRefMode } from '../services/link-ref-types.js';
 
 export interface PendingCliInput {
+  /** Original user-visible text only. Never reconstruct from the prompt. */
+  displayText?: string;
   scheduledRun?: Session['scheduledRun'];
   queueAfterActiveTurn?: true;
-  /** Set by the daemon only when the bot→bot Queue rule alone made this input
-   *  `queueAfterActiveTurn` (a foreign bot's message without `@steer`; never a
-   *  group serial input or workflow handoff): it waits for the visible turn
-   *  boundary rather than for the CLI to go idle (isHeldBotInput). */
+  /** Bot queue provenance. Followed replies still carry their own serial
+   * constraint and remain excluded from isHeldBotInput. */
   foreignBotInput?: true;
+  /** Set by the daemon only for a foreign bot's message that opened with
+   *  `@steer`, so the bot→bot Queue rule let it into the running turn: like a
+   *  human's follow-up it may pass held bot inputs (promoteInteractiveInputPastSchedules). */
+  steeredBotInput?: true;
   content: string;
   /** Refreshed catalog parked for the TraeX RPC write edge; folded into
    *  `content` if the item is written through a plain-text transport instead. */
@@ -57,6 +62,7 @@ export interface PendingCliInput {
   /** Stable authenticated controller of the surrounding session/task. */
   trustedController?: TrustedCaller;
   codexAppInput?: CodexAppTurnInput;
+  localImages?: string[];
   /** Best-effort CLI-native title to apply after this exact user input has
    * reached the CLI. Used by terminal Codex-family CLIs so their resume picker
    * does not fall back to Botmux's injected routing envelope. */
@@ -98,6 +104,49 @@ export interface PendingCliInput {
    *  services/restart-interruption.ts). Lets a replay of this input after a
    *  second restart carry only the newest note. */
   restartNoteOriginalContent?: string;
+  /** Epoch ms when this queued entry first entered the queue. Preserved across
+   *  coalescing (earliest timestamp wins), requeue, promotion, and unsent-input
+   *  persistence. */
+  enqueuedAt?: number;
+  /** Internal unsent-journal lineage and first-save age. The journal stores these
+   *  in aligned file metadata rather than as user-input content; queue transforms
+   *  preserve them so repeated handoffs cannot renew an expired input. */
+  unsentInputRecovery?: { ids: string[]; savedAtMs: number };
+}
+
+export function isValidEnqueuedAt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+/** Stamp `enqueuedAt` on a queued entry if it does not already carry a valid
+ *  enqueue timestamp, preserving both object identity and any earlier stamp. */
+export function ensurePendingCliInputEnqueuedAt<T extends { enqueuedAt?: number }>(
+  item: T,
+  nowMs: number = Date.now(),
+): T {
+  if (!isValidEnqueuedAt(item.enqueuedAt) && isValidEnqueuedAt(nowMs)) {
+    item.enqueuedAt = nowMs;
+  }
+  return item;
+}
+
+/** Summarize pending queued entries by entry count (not raw coalesced message
+ *  count) and the earliest valid `enqueuedAt` across all entries (`null` when
+ *  empty or no entry carries a valid timestamp). */
+export function summarizePendingCliInputQueue(
+  entries: ReadonlyArray<{ enqueuedAt?: number }>,
+): { pendingCount: number; oldestEnqueuedAt: number | null } {
+  let oldestEnqueuedAt: number | null = null;
+  for (const entry of entries) {
+    if (!isValidEnqueuedAt(entry.enqueuedAt)) continue;
+    if (oldestEnqueuedAt === null || entry.enqueuedAt < oldestEnqueuedAt) {
+      oldestEnqueuedAt = entry.enqueuedAt;
+    }
+  }
+  return {
+    pendingCount: entries.length,
+    oldestEnqueuedAt,
+  };
 }
 
 /**
@@ -239,6 +288,7 @@ export function mergeQueuedCliInput(
     || tail.queuedActivationToken || next.queuedActivationToken
     || tail.vcMeetingImTurnOrigin || next.vcMeetingImTurnOrigin
     || tail.codexAppInput || next.codexAppInput
+    || tail.localImages?.length || next.localImages?.length
     || tail.nativeSessionTitle || next.nativeSessionTitle
     || tail.nativeSessionTitlePrompt || next.nativeSessionTitlePrompt
     || tail.logicalContent || next.logicalContent
@@ -251,8 +301,24 @@ export function mergeQueuedCliInput(
   const sourceIds = (item: PendingCliInput) => item.structuredSourceTurnIds ?? (item.turnId ? [item.turnId] : []);
   tail.structuredSourceTurnIds = [...sourceIds(tail), ...sourceIds(next)];
   tail.content = `${tail.content}\n\n${next.content}`;
+  if (tail.displayText || next.displayText) tail.displayText = [tail.displayText, next.displayText].filter(Boolean).join("\n\n");
   if (!isPersonActorTurnId(tail.turnId) || isPersonActorTurnId(next.turnId)) {
     tail.turnId = next.turnId ?? tail.turnId;
+  }
+  const tailEnqueuedAt = isValidEnqueuedAt(tail.enqueuedAt) ? tail.enqueuedAt : undefined;
+  const nextEnqueuedAt = isValidEnqueuedAt(next.enqueuedAt) ? next.enqueuedAt : undefined;
+  if (tailEnqueuedAt !== undefined && nextEnqueuedAt !== undefined) {
+    tail.enqueuedAt = Math.min(tailEnqueuedAt, nextEnqueuedAt);
+  } else if (tailEnqueuedAt === undefined && nextEnqueuedAt !== undefined) {
+    tail.enqueuedAt = nextEnqueuedAt;
+  }
+  const recoveries = [tail.unsentInputRecovery, next.unsentInputRecovery]
+    .filter((recovery): recovery is NonNullable<PendingCliInput['unsentInputRecovery']> => !!recovery);
+  if (recoveries.length > 0) {
+    tail.unsentInputRecovery = {
+      ids: [...new Set(recoveries.flatMap(recovery => recovery.ids))],
+      savedAtMs: Math.min(...recoveries.map(recovery => recovery.savedAtMs)),
+    };
   }
   return true;
 }
@@ -356,27 +422,31 @@ export interface SpawnEffectiveInitialPrompt<TCodexAppInput = unknown> {
   effectiveInitialPrompt: string;
   effectivePromptCodexAppInput?: TCodexAppInput;
   effectiveInitialSkillCatalogFingerprint?: string;
+  effectiveInitialWikiIndexFingerprint?: string;
 }
 
 /** Resolve the authoritative opening-turn prompt, structured input, and
- * embedded skill-catalog fingerprint consumed by the worker `init` handler
- * after `spawnCli` completes. Prefers the explicit `spawnCli` return value,
- * then the module-level last-spawn state, falling back to the incoming `init`
- * payload only when neither was produced (e.g. legacy test stubs). */
+ * embedded skill-catalog/wiki-index fingerprints consumed by the worker `init`
+ * handler after `spawnCli` completes. Prefers the explicit `spawnCli` return
+ * value, then the module-level last-spawn state, falling back to the incoming
+ * `init` payload only when neither was produced (e.g. legacy test stubs). */
 export function resolveInitEffectivePrompt<TCodexAppInput = unknown>(opts: {
   spawnResult?: SpawnEffectiveInitialPrompt<TCodexAppInput>;
   lastSpawnEffectiveInitialPrompt?: string;
   lastSpawnEffectivePromptCodexAppInput?: TCodexAppInput;
   lastSpawnInitialSkillCatalogFingerprint?: string;
+  lastSpawnInitialWikiIndexFingerprint?: string;
   fallbackPrompt: string;
   fallbackPromptCodexAppInput?: TCodexAppInput;
   fallbackPendingSkillCatalogFingerprint?: string;
+  fallbackPendingWikiIndexFingerprint?: string;
 }): SpawnEffectiveInitialPrompt<TCodexAppInput> {
   if (opts.spawnResult) {
     return {
       effectiveInitialPrompt: opts.spawnResult.effectiveInitialPrompt,
       effectivePromptCodexAppInput: opts.spawnResult.effectivePromptCodexAppInput,
       effectiveInitialSkillCatalogFingerprint: opts.spawnResult.effectiveInitialSkillCatalogFingerprint,
+      effectiveInitialWikiIndexFingerprint: opts.spawnResult.effectiveInitialWikiIndexFingerprint,
     };
   }
   return {
@@ -384,6 +454,8 @@ export function resolveInitEffectivePrompt<TCodexAppInput = unknown>(opts: {
     effectivePromptCodexAppInput: opts.lastSpawnEffectivePromptCodexAppInput ?? opts.fallbackPromptCodexAppInput,
     effectiveInitialSkillCatalogFingerprint: opts.lastSpawnInitialSkillCatalogFingerprint
       ?? opts.fallbackPendingSkillCatalogFingerprint,
+    effectiveInitialWikiIndexFingerprint: opts.lastSpawnInitialWikiIndexFingerprint
+      ?? opts.fallbackPendingWikiIndexFingerprint,
   };
 }
 
@@ -479,30 +551,83 @@ export function terminalReleasesDurableTurn(
     && current.dispatchAttempt === terminal.dispatchAttempt;
 }
 
+/** Inputs with their own delivery/continuation protocol are hard boundaries for
+ *  every interactive promotion path, including one hidden behind another item. */
+function hasHardPromotionBarrier(item: PendingCliInput): boolean {
+  return item.dispatchAttempt !== undefined
+    || !!item.durablePrimaryInbox || !!item.codexAppDispatchId || !!item.codexAppInput
+    || !!item.queuedActivationToken || !!item.vcMeetingImTurnOrigin
+    || !!item.taskContinuation || !!item.trustedCaller?.taskContinuation
+    || !!item.noReplay || !!item.traexAutoModelRecovery || !!item.traexAutoModelContinuation;
+}
+
+/** A board hint is a daemon-minted, callerless system notification, not an
+ *  unknown legacy human message. It is transparent only AFTER an actually
+ *  blocked schedule/held-bot prefix. A hint already at the head must keep its
+ *  own ordinary type-ahead turn rather than being overtaken by a later human. */
+function isTransparentBoardHint(item: PendingCliInput): boolean {
+  return item.trustedCaller === undefined
+    && !!item.turnId && parseHintTurnId(item.turnId) !== null
+    && !item.queueAfterActiveTurn && !item.foreignBotInput
+    && !item.activeTurnSteer && !item.codexAppSteerable && !item.steerSenderOpenId
+    && !item.steeredBotInput
+    && !item.turnCallerOpenId && !item.scheduledRun && !item.traexAutoModelPreflightDone
+    // Per-turn credential snapshots make order semantically visible: an older
+    // hint written after a newer human could restore a rotated/cleared credential.
+    && !item.mojoLivePatch
+    && !hasHardPromotionBarrier(item);
+}
+
 function promoteInteractiveInputPastPrefix(
   pending: PendingCliInput[],
   mayControlActiveTurn: (input: PendingCliInput) => boolean,
-  isBlockedSchedule: (item: PendingCliInput) => boolean,
+  isBlockedSchedule: (item: PendingCliInput) => boolean | 'followed-reply',
   requireSerialSchedule = true,
+  admitsSteeredBot: () => boolean = () => false,
+  onPromoted?: (info: { fromIndex: number; prefixLength: number }) => void,
 ): boolean {
   let index = 0;
+  // A transparent hint is skipped only on the human-interactive promotion path.
+  // A steeredBot candidate must cross the bot-only held prefix only, so remember
+  // whether the scan crossed a hint and deny that composition in the guard below.
+  let crossedTransparentHint = false;
   while (index < pending.length) {
     const item = pending[index]!;
-    if (!isBlockedSchedule(item)
-      || (requireSerialSchedule && !item.queueAfterActiveTurn) || item.dispatchAttempt !== undefined
-      || item.durablePrimaryInbox || item.queuedActivationToken
-      || item.vcMeetingImTurnOrigin || item.taskContinuation || item.noReplay) break;
-    index++;
+    const blocked = isBlockedSchedule(item);
+    if (blocked) {
+      // Only the authenticated source human may pass this caller continuation.
+      // Keep every other delivery barrier, including item.taskContinuation.
+      const barrier = blocked === 'followed-reply' ? { ...item, trustedCaller: undefined } : item;
+      if ((requireSerialSchedule && !item.queueAfterActiveTurn) || hasHardPromotionBarrier(barrier)) break;
+      index++;
+      continue;
+    }
+    // Keep scanning through a known system hint only when a real blocked prefix
+    // precedes it. Unknown/callerless non-board items remain fail-closed walls.
+    if (index > 0 && isTransparentBoardHint(item)) {
+      crossedTransparentHint = true;
+      index++;
+      continue;
+    }
+    break;
   }
   if (index === 0 || index === pending.length) return false;
   const input = pending[index]!;
-  if (input.trustedCaller?.senderType !== 'user' || input.trustedCaller.source !== undefined
-    || input.queueAfterActiveTurn || input.dispatchAttempt !== undefined
-    || input.durablePrimaryInbox || input.codexAppDispatchId || input.queuedActivationToken
-    || input.vcMeetingImTurnOrigin || input.taskContinuation || input.noReplay
-    || input.traexAutoModelRecovery || !mayControlActiveTurn(input)) return false;
+  // Merge of the board-hint hardening (hint-id exclusion + unified barrier set)
+  // and the steered-bot exception: a @steer bot may be the candidate through the
+  // same principal gate, but it still crosses no hard delivery barrier.
+  const steeredBot = input.steeredBotInput === true && input.trustedCaller?.senderType === 'bot' && admitsSteeredBot();
+  if ((input.trustedCaller?.senderType !== 'user' && !steeredBot) || input.trustedCaller?.source !== undefined
+    || !!(input.turnId && parseHintTurnId(input.turnId))
+    || input.queueAfterActiveTurn || hasHardPromotionBarrier(input)
+    || (steeredBot && crossedTransparentHint)
+    || !mayControlActiveTurn(input)) return false;
   pending.splice(index, 1);
   pending.unshift(input);
+  // `index` is both the moved item's original position and the length of the
+  // prefix it crossed; callers use it to roll the reorder back if the targeted
+  // turn closes during the flush's async admission checks.
+  onPromoted?.({ fromIndex: index, prefixLength: index });
   return true;
 }
 
@@ -550,31 +675,89 @@ export function heldBotInputAllowsTypeAhead(
     && !!next && isHeldBotInput(next);
 }
 
+/** Compare the bounded source human with the candidate using the same
+ * open-id/union-id principal semantics as active-turn authority. The immediate
+ * peer bot is deliberately not part of this comparison. */
+function continuationSourceMatchesUser(
+  source: NonNullable<TrustedCaller['taskContinuation']>,
+  user: TrustedCaller,
+): boolean {
+  return sameTrustedPrincipal({
+    requestLarkAppId: source.appId,
+    requestUserOpenId: source.openId,
+    ...(source.unionId ? { requestUserUnionId: source.unionId } : {}),
+    senderType: 'user',
+  }, user);
+}
+
 /** A serial schedule prefix may wait indefinitely behind an active task.
  * Let its authenticated human controller steer without changing the order of
  * other user messages or crossing a durable/group/continuation boundary.
  *
  * With `mayJoinPastHeldBots`, held bot inputs ({@link isHeldBotInput}) may be
  * part of that prefix too, interleaved with schedules in any order: a bot input
- * the daemon holds must not keep back a human's live follow-up. A prefix that
- * holds any schedule keeps the schedule's principal gate (`mayControlActiveTurn`);
- * a prefix of only bot inputs uses `mayJoinPastHeldBots`, the gate the human
- * would have met without them. The prefix keeps its own order. */
+ * the daemon holds must not keep back a human's live follow-up. A callerless,
+ * non-serial decision-board hint may also occur inside the prefix; it is retained
+ * in place while the scan continues to the first live human. A hint already at
+ * the head is not a blocked prefix and keeps its ordinary type-ahead turn.
+ * A prefix that holds any schedule keeps the schedule's principal gate
+ * (`mayControlActiveTurn`); a prefix of only bot inputs uses `mayJoinPastHeldBots`,
+ * the gate the human would have met without them. With `steeredBotsMayJoin`, a
+ * foreign bot's `@steer` message (`steeredBotInput`) may pass a prefix of only
+ * held bot inputs the same way, since `@steer` is how a bot asks into the running
+ * turn; it never passes a schedule or a transparent board hint (the hint-skip
+ * surface belongs to the human-interactive path). The prefix keeps its own order. */
 export function promoteInteractiveInputPastSchedules(
   pending: PendingCliInput[],
   mayControlActiveTurn: (input: PendingCliInput) => boolean,
   mayJoinPastHeldBots?: (input: PendingCliInput) => boolean,
+  steeredBotsMayJoin = false,
+  onPromoted?: (info: { fromIndex: number; prefixLength: number; crossedReply?: boolean }) => void,
+  activeCodexSessionId?: string,
 ): boolean {
+  let crossedReply = false;
+  const sources: NonNullable<TrustedCaller['taskContinuation']>[] = [];
   let prefixHasSchedule = false;
   return promoteInteractiveInputPastPrefix(pending,
-    input => (prefixHasSchedule || !mayJoinPastHeldBots ? mayControlActiveTurn : mayJoinPastHeldBots)(input),
+    input => {
+      if (!crossedReply) return (prefixHasSchedule || !mayJoinPastHeldBots
+        ? mayControlActiveTurn : mayJoinPastHeldBots)(input);
+      const user = input.trustedCaller;
+      return user?.senderType === 'user' && mayControlActiveTurn(input)
+        && !!mayJoinPastHeldBots && mayJoinPastHeldBots(input)
+        && sources.every(c => continuationSourceMatchesUser(c, user));
+    },
     item => {
       if (isPromotableScheduleItem(item)) {
         prefixHasSchedule = true;
         return true;
       }
-      return !!mayJoinPastHeldBots && isHeldBotInput(item);
-    });
+      if (!mayJoinPastHeldBots) return false;
+      if (isHeldBotInput(item)) return true;
+      // A followed cross-chat reply keeps its own turn. Only move the human,
+      // never grant the bot permission to join the ongoing turn.
+      if (!activeCodexSessionId || !item.foreignBotInput || !item.turnId
+        || parseScheduledTurnId(item.turnId) || parseHintTurnId(item.turnId)
+        || item.scheduledRun || item.mojoLivePatch || item.steeredBotInput) return false;
+      const bot = item.trustedCaller;
+      if (bot) {
+        const c = bot.taskContinuation;
+        if (bot.senderType !== 'bot' || bot.source !== undefined || !c
+          || !c.openId || !c.sourceTurnId || c.sourceSessionId !== activeCodexSessionId
+          || c.appId !== bot.requestLarkAppId) return false;
+        sources.push(c);
+      }
+      // A callerless reply pushes no source, so the candidate `sources.every`
+      // check is vacuous: that case is safe only because the sole production
+      // caller still requires the authenticated active-turn principal gate
+      // (`mayControlActiveTurn`). A future permissive caller must add an explicit
+      // callerless authorization instead of relying on this vacuous truth.
+      crossedReply = true;
+      return 'followed-reply';
+    },
+    true,
+    () => steeredBotsMayJoin && !!mayJoinPastHeldBots && !prefixHasSchedule && !crossedReply,
+    info => onPromoted?.(crossedReply ? { ...info, crossedReply } : info));
 }
 
 /** A quota hold applies only to automatic ticks, not to an owner's urgent input.

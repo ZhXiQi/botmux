@@ -7,11 +7,11 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { isHeadlessSessionChatId, larkTransportEnabled } from './types.js';
 import { isRemoteBackendId } from './remote-cli-ids.js';
 import { normalizeBrand, type Brand } from '../im/lark/lark-hosts.js';
-import { findRealToolBinary, installLoginShellPathShim, sessionIdentityDataDir, sessionIdentityBinDir, sessionVisiblePath } from './cli-identity.js';
+import { applyLoginShellPathShim, findRealToolBinary, sessionIdentityDataDir, sessionIdentityBinDir, sessionVisiblePath } from './cli-identity.js';
 import { resolveEntrySpawn } from './self-spawn.js';
 import { headlessChatId, isHeadlessId } from '../services/headless-session-store.js';
-import { resolveBotmuxWrapperBinDir } from './botmux-wrapper.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
+import { LARK_DOCUMENT_CLIENT_TIMEOUT_MS } from './lark-document-budget.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
 import type { ProtectedLoopbackService } from './protected-http-egress-host.js';
 
@@ -33,7 +33,7 @@ export function larkToolLoopbackService(sessionId: string, ipcPort: number): Pro
     attestProcessPeer: true,
     // The route runs a platform credential grant for `--as user`; a sandboxed
     // runner reaches it through this relay, which must not cut it sooner.
-    upstreamTimeoutMs: GRANT_ROUTE_CLIENT_TIMEOUT_MS,
+    upstreamTimeoutMs: Math.max(GRANT_ROUTE_CLIENT_TIMEOUT_MS, LARK_DOCUMENT_CLIENT_TIMEOUT_MS),
   };
 }
 export interface LarkToolBinding {
@@ -98,13 +98,18 @@ export interface LarkToolBindingFacts {
   backendType: import('../adapters/backend/types.js').BackendType;
 }
 
+/** Workflow binding is opt-in per launch. Only the daemon-owned v3 ephemeral
+ * attempt path may enable it; legacy/other workflow workers stay unwrapped. */
+export type WorkflowLarkBindingMode = boolean | 'v3-ephemeral';
+
 /** Whether this session shape runs the managed lark-cli wrapper, before the
  * bot's own larkToolBinding switch. The worker decides its spawn from this and
  * daemon-side mirrors (session env lock, identity model check) must too, or the
  * two sides disagree about whether ZDOTDIR/BASH_ENV belong to botmux.
- * Old/adopt/remote/workflow sessions and external app-servers do not use it. */
-export function larkToolBindingEffective(config: LarkToolBindingFacts, workflow = false): boolean {
-  return !(workflow || config.adoptMode || config.existingAppServerEndpoint
+ * Old/adopt/remote sessions, external app-servers and ordinary workflow workers
+ * do not use it. A daemon-registered v3 ephemeral attempt is the sole exception. */
+export function larkToolBindingEffective(config: LarkToolBindingFacts, workflow: WorkflowLarkBindingMode = false): boolean {
+  return !(workflow === true || config.adoptMode || config.existingAppServerEndpoint
     || isRemoteBackendId(config.backendType) || !larkToolIdentityEnabled(config));
 }
 
@@ -114,20 +119,20 @@ export function usesLarkToolBinding(config: LarkToolBindingFacts & {
   sessionId: string; larkAppId: string;
   resume?: boolean; forkSession?: boolean;
   larkToolBinding?: boolean;
-}, _dataDir?: string, workflow = false): boolean {
+}, _dataDir?: string, workflow: WorkflowLarkBindingMode = false): boolean {
   return larkToolBindingEffective(config, workflow) && config.larkToolBinding !== false;
 }
 
 /**
  * Which identity publication model a spawn runs.
  *
- * - `proven`: the Linux managed entry proves its execution over the loopback
+ * - `proven`: a supported managed entry proves its execution over the loopback
  *   current-execution channel and receives the identity CONTENT in memory; no
  *   token is written to disk. Requires the daemon loopback to be reachable
  *   inside the sandbox, so network-isolated sandboxes (`--unshare-net`, or a
  *   slirp policy that does not share host loopback) are excluded.
  * - `single`: every other path (adopt / remote / external app-server /
- *   workflow / non-Lark transport / non-Linux / loopback-isolated sandbox)
+ *   workflow / non-Lark transport / unsupported platform or backend / loopback-isolated sandbox)
  *   keeps the legacy single-snapshot file that is overwritten or removed on
  *   every turn.
  *
@@ -142,10 +147,16 @@ export function usesLarkToolBinding(config: LarkToolBindingFacts & {
  */
 export type IdentityStorageModel = 'single' | 'proven';
 
+function platformSupportsProven(platform: NodeJS.Platform, backendType?: LarkToolBindingFacts['backendType']): boolean {
+  return platform === 'linux' || (platform === 'darwin' && (backendType === 'pty' || backendType === 'tmux'));
+}
+
 export function resolveIdentityStorageModel(input: {
   /** A live protected relay verifies the original process on each exact route. */
   attestedLoopback?: boolean;
   platform: NodeJS.Platform;
+  /** The managed terminal backend, when this decision is for a terminal launch. */
+  backendType?: LarkToolBindingFacts['backendType'];
   binding: boolean;
   /** Whether a local sandbox actually wraps the spawn (worker spawn fact). */
   sandboxEngaged: boolean;
@@ -153,13 +164,14 @@ export function resolveIdentityStorageModel(input: {
    *  fact: false under --unshare-net and under a slirp policy). */
   loopbackShared: boolean;
 }): IdentityStorageModel {
-  if (input.platform !== 'linux' || !input.binding) return 'single';
+  if (!platformSupportsProven(input.platform, input.backendType) || !input.binding) return 'single';
+  if (input.platform === 'darwin' && !input.loopbackShared) return 'single';
   if (input.sandboxEngaged && !input.loopbackShared && input.attestedLoopback !== true) return 'single';
   return 'proven';
 }
 
 /** Structural half the daemon can check independently of the worker: proven
- *  requires Linux and the managed lark-tool binding (adopt / remote / external
+ *  requires a supported platform/backend and the managed lark-tool binding (adopt / remote / external
  *  app-server / workflow / apiOnly / disabled transport are structurally
  *  single). Sandbox engagement and loopback reachability are deliberately NOT
  *  inputs here — they are spawn-time facts only the worker has. The daemon
@@ -169,7 +181,8 @@ export function resolveIdentityStorageModel(input: {
 export function identityBindingAllowsProven(input: Parameters<typeof usesLarkToolBinding>[0] & {
   platform: NodeJS.Platform;
 }): boolean {
-  return input.platform === 'linux' && usesLarkToolBinding(input);
+  if (input.platform === 'darwin' && input.headless) return false;
+  return platformSupportsProven(input.platform, input.backendType) && usesLarkToolBinding(input);
 }
 
 /** Clean up managed lark-cli binding files and wrappers when binding is disabled. */
@@ -223,7 +236,7 @@ export function sessionLarkToolBound(input: {
   workerLive: boolean;
   /** The facts the worker's own usesLarkToolBinding decision reads. */
   spawnFacts: Parameters<typeof usesLarkToolBinding>[0];
-  workflow?: boolean;
+  workflow?: WorkflowLarkBindingMode;
 }): boolean {
   if (input.botConfig?.larkToolBinding === false) return false;
   if (hasLarkToolBinding(input.dataDir, input.sessionId)) return true;
@@ -241,6 +254,7 @@ export function prepareLarkToolEnv(input: {
   defaultAs?: 'bot' | 'user';
   userNative?: boolean;
   effectivePath?: string;
+  effectiveShell?: string;
   runner?: { command: string; args: string[] };
   /** Sandboxed session: the wrapper must name its runner by realpath, since a
    *  fresh bwrap root has no alias for a symlinked home. */
@@ -292,12 +306,12 @@ export function prepareLarkToolEnv(input: {
     ...(sourceTsconfigPath ? [`TSX_TSCONFIG_PATH=${quote(sourceTsconfigPath)}`, 'export TSX_TSCONFIG_PATH'] : []),
     `exec ${[...[runner.command, ...runner.args].map(p => sessionVisiblePath(p, input.canonicalPaths)), '--binding', bindingPath, '--'].map(quote).join(' ')} "$@"`, '',
   ].join('\n'), { mode: 0o755 });
-  const { zdotdir, bashEnv } = installLoginShellPathShim(binDir);
   input.env.PATH = [binDir, ...(input.env.PATH ?? '').split(':').filter(p => p !== binDir)].join(':');
-  input.env.BOTMUX_IDENTITY_BIN = binDir;
-  input.env.BOTMUX_WRAPPER_BIN = resolveBotmuxWrapperBinDir(input.env);
-  input.env.ZDOTDIR = zdotdir;
-  input.env.BASH_ENV = bashEnv;
+  applyLoginShellPathShim(input.env, binDir, {
+    pathValue: input.effectivePath ?? input.env.PATH,
+    effectiveShell: input.effectiveShell,
+    canonicalPaths: input.canonicalPaths,
+  });
   input.env.SESSION_DATA_DIR = rootDir;
   input.env.BOTMUX_SESSION_ID = input.sessionId;
   input.env.BOTMUX_LARK_TOOL_BINDING = bindingPath;

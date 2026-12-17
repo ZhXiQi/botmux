@@ -8,8 +8,23 @@
  *   - 状态只有 6 个，用于分组；各人的流程词（在审 / 可合 …）写在自由文本 stage 里。
  */
 import type { Locale } from '../../i18n/types.js';
-import { chatAppLink, larkHosts, type Brand } from '../../im/lark/lark-hosts.js';
+import { chatAppLink, larkHosts, threadAppLink, type Brand } from '../../im/lark/lark-hosts.js';
 import { compactNoticeCard, escapeNoticeMarkdown, noticeItemLink, noticeMarkdownLink } from './notice-card.js';
+import type { BoardStep } from './steps.js';
+import { normalizeBoardCardConfig, type BoardCardConfig } from './task-board-config.js';
+
+export {
+  BOARD_STEP_LIMITS,
+  BOARD_STEP_STATUSES,
+  applyBoardStepUpdates,
+  boardStepsFromJson,
+  isBoardStepStatus,
+  normalizeBoardSteps,
+  parseBoardStepSpec,
+  parseBoardStepUpdateSpec,
+  summarizeBoardSteps,
+} from './steps.js';
+export type { BoardStep, BoardStepStatus, BoardStepSummary, BoardStepUpdate } from './steps.js';
 
 export const BOARD_STATES = ['decide', 'accept', 'active', 'waiting', 'done', 'closed'] as const;
 export type BoardState = typeof BOARD_STATES[number];
@@ -137,6 +152,8 @@ export interface BoardItem {
   parentSeq?: number;
   /** 管家写的「在等谁」（`--waiting-on`），如「PR 作者」「评审群双审」「外部团队」；没写时缺省。 */
   waitingOn?: string;
+  /** 显式分步骤进度；没有时 Dashboard 可用直接子任务派生。 */
+  steps?: BoardStep[];
 }
 
 export interface BoardEvent {
@@ -331,6 +348,8 @@ export function parseUnlinkSpec(raw: string): BoardUnlink | { error: string } {
 
 export interface LinkRenderContext {
   brand: Brand;
+  threadJumpMode?: BoardCardConfig['threadJumpMode'];
+  threadPosition?(threadId: string): number | undefined;
   /** Dashboard 对外基址（不含尾斜杠）；没有时 session 链接不渲染。 */
   dashboardBase?: string;
 }
@@ -351,10 +370,7 @@ export function linkUrl(link: BoardLink, ctx: LinkRenderContext): string | undef
       return chatAppLink(link.ref, ctx.brand);
     case 'thread': {
       const [chatId, threadId] = link.ref.split('/');
-      const host = larkHosts(ctx.brand).applink;
-      const chat = encodeURIComponent(chatId);
-      const thread = encodeURIComponent(threadId);
-      return `https://${host}/client/thread/open?open_chat_id=${chat}&open_thread_id=${thread}&openchatid=${chat}&openthreadid=${thread}&thread_position=-1`;
+      return chatId && threadId ? threadAppLink(chatId, threadId, ctx.brand, ctx.threadJumpMode, ctx.threadJumpMode === 'latest' ? ctx.threadPosition?.(threadId) : undefined) : undefined;
     }
     case 'session':
       return ctx.dashboardBase ? `${ctx.dashboardBase}/#/sessions?session=${encodeURIComponent(link.ref)}` : undefined;
@@ -404,9 +420,9 @@ export function effectivePrimaryChat(links: readonly BoardLink[], primaryChat?: 
   return (primaryChat ? chats.find(l => l.ref === primaryChat) : undefined) ?? chats[0];
 }
 
-/** 没有群、也没写无群原因：list / show / 页面据此标「缺群」，提醒管家补。 */
+/** 没有群/话题、也没写无群原因：list / show / 页面据此标「缺群」，提醒管家补。 */
 export function itemMissingChat(item: Pick<BoardItem, 'noChatReason'>, links: readonly BoardLink[]): boolean {
-  return !links.some(l => l.kind === 'chat') && !item.noChatReason?.trim();
+  return !links.some(l => l.kind === 'chat' || l.kind === 'thread') && !item.noChatReason?.trim();
 }
 
 /** 单项详情页的路径入口；Dashboard 收到后 302 到 `/#/board/<app>/<seq>`。 */
@@ -442,8 +458,13 @@ export interface StewardConfig {
   enabled: boolean;
   /** 管家所在群：owner 在这里交代任务，批次也送进这个群的 chat 级会话。 */
   chatId?: string;
+  dispatchChatId?: string;
+  workerBot?: string;
   guideMode?: StewardGuideMode;
   guideText?: string;
+  taskBoardCard?: boolean;
+  boardCard?: BoardCardConfig;
+  vars?: Record<string, string>;
   /**
    * botmux 拉新群时，新群里有管家的 owner 就把管家一起拉进去（管家只是进群，不发言、不开会话），
    * 让它之后能用自己的 bot 身份在群里推进。默认开，只在关掉时写 `false`。
@@ -469,9 +490,14 @@ export interface StewardConfig {
    * 并给管家会话发一条合并的短通知。只提示，不改状态。默认关，只在打开时写 `true`。
    */
   taskHints?: boolean;
+  /** Antigravity 回合内同步看板，默认关，只在打开时写 `true`。 */
+  boardSyncHook?: boolean;
 }
 
 export const STEWARD_GUIDE_TEXT_MAX = 20_000;
+const STEWARD_VAR_KEY = /[\p{Script=Han}A-Za-z0-9_]{1,32}/u;
+const STEWARD_VAR_KEY_EXACT = new RegExp(`^${STEWARD_VAR_KEY.source}$`, 'u');
+const STEWARD_VAR_PLACEHOLDER = new RegExp(`\\{\\{(${STEWARD_VAR_KEY.source})\\}\\}`, 'gu');
 
 /**
  * bots.json / Dashboard 写入的统一校验。等于默认（关、无群、无自定义、拉群带管家）时返回 null，
@@ -483,7 +509,7 @@ export function normalizeStewardConfig(raw: unknown):
   if (raw === null || raw === undefined) return { ok: true, value: null };
   if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'steward 必须是对象' };
   const r = raw as Record<string, unknown>;
-  const known = new Set(['enabled', 'chatId', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints']);
+  const known = new Set(['enabled', 'chatId', 'dispatchChatId', 'workerBot', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'boardCard', 'boardSyncHook', 'vars']);
   const unknown = Object.keys(r).filter(k => !known.has(k));
   if (unknown.length) return { ok: false, reason: `steward 有未知字段：${unknown.join(', ')}` };
   if (r.enabled !== undefined && typeof r.enabled !== 'boolean') return { ok: false, reason: 'steward.enabled 必须是布尔值' };
@@ -502,12 +528,47 @@ export function normalizeStewardConfig(raw: unknown):
   if (r.taskHints !== undefined && r.taskHints !== null && typeof r.taskHints !== 'boolean') {
     return { ok: false, reason: 'steward.taskHints 必须是布尔值' };
   }
+  if (r.taskBoardCard !== undefined && r.taskBoardCard !== null && typeof r.taskBoardCard !== 'boolean') {
+    return { ok: false, reason: 'steward.taskBoardCard 必须是布尔值' };
+  }
+  if (r.boardSyncHook !== undefined && r.boardSyncHook !== null && typeof r.boardSyncHook !== 'boolean') {
+    return { ok: false, reason: 'steward.boardSyncHook 必须是布尔值' };
+  }
+  const boardCard = normalizeBoardCardConfig(r.boardCard);
+  if (!boardCard.ok) return boardCard;
+  let vars: Record<string, string> | undefined;
+  if (r.vars !== undefined) {
+    if (r.vars === null || typeof r.vars !== 'object' || Array.isArray(r.vars)) {
+      return { ok: false, reason: 'steward.vars 必须是键值对象' };
+    }
+    const entries = Object.entries(r.vars);
+    if (entries.length > 20) return { ok: false, reason: 'steward.vars 最多 20 个键' };
+    for (const [key, value] of entries) {
+      if (!STEWARD_VAR_KEY_EXACT.test(key)) return { ok: false, reason: `steward.vars 键不合法：${key}` };
+      if (typeof value !== 'string' || value.length > 2000) return { ok: false, reason: `steward.vars 的值必须是最多 2000 字符的字符串：${key}` };
+    }
+    if (entries.length) vars = Object.fromEntries(entries) as Record<string, string>;
+  }
   let chatId: string | undefined;
   if (r.chatId !== undefined && r.chatId !== null && r.chatId !== '') {
     if (typeof r.chatId !== 'string' || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(r.chatId)) {
       return { ok: false, reason: 'steward.chatId 必须是 oc_ 开头的群 ID' };
     }
     chatId = r.chatId;
+  }
+  let dispatchChatId: string | undefined;
+  if (r.dispatchChatId !== undefined && r.dispatchChatId !== null && r.dispatchChatId !== '') {
+    if (typeof r.dispatchChatId !== 'string' || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(r.dispatchChatId)) {
+      return { ok: false, reason: 'steward.dispatchChatId 必须是 oc_ 开头的群 ID' };
+    }
+    dispatchChatId = r.dispatchChatId;
+  }
+  let workerBot: string | undefined;
+  if (r.workerBot !== undefined && r.workerBot !== null && r.workerBot !== '') {
+    if (typeof r.workerBot !== 'string' || !/^cli_[A-Za-z0-9_-]{1,128}$/.test(r.workerBot)) {
+      return { ok: false, reason: 'steward.workerBot 必须是 cli_ 开头的 App ID' };
+    }
+    workerBot = r.workerBot;
   }
   let guideMode: StewardGuideMode | undefined;
   if (r.guideMode !== undefined && r.guideMode !== null) {
@@ -527,6 +588,8 @@ export function normalizeStewardConfig(raw: unknown):
   const value: StewardConfig = {
     enabled,
     ...(chatId ? { chatId } : {}),
+    ...(dispatchChatId ? { dispatchChatId } : {}),
+    ...(workerBot ? { workerBot } : {}),
     ...(guideMode && guideMode !== 'append' ? { guideMode } : {}),
     ...(guideText ? { guideText } : {}),
     ...(r.autoJoinNewGroups === false ? { autoJoinNewGroups: false } : {}),
@@ -534,10 +597,15 @@ export function normalizeStewardConfig(raw: unknown):
     ...(r.decisionCards === false ? { decisionCards: false } : {}),
     ...(r.closeHints === true ? { closeHints: true } : {}),
     ...(r.taskHints === true ? { taskHints: true } : {}),
+    ...(r.boardSyncHook === true ? { boardSyncHook: true } : {}),
+    ...(r.taskBoardCard === true ? { taskBoardCard: true } : {}),
+    ...(boardCard.value ? { boardCard: boardCard.value } : {}),
+    ...(vars ? { vars } : {}),
   };
-  if (!value.enabled && !value.chatId && !value.guideMode && !value.guideText
+  if (!value.enabled && !value.chatId && !value.dispatchChatId && !value.workerBot && !value.guideMode && !value.guideText
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
-    && value.decisionCards !== false && value.taskHints !== true) {
+    && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true
+    && value.boardSyncHook !== true && !value.boardCard && !value.vars) {
     return { ok: true, value: null };
   }
   return { ok: true, value };
@@ -560,6 +628,16 @@ export function stewardReady(cfg: StewardConfig | undefined): cfg is StewardConf
 /** 要不要往管家群发拍板卡片：管家可用（开关开 + 选了管家群）且没关「飞书卡片拍板」。 */
 export function stewardDecisionCardsOn(cfg: StewardConfig | undefined): cfg is StewardConfig & { chatId: string } {
   return stewardReady(cfg) && cfg.decisionCards !== false;
+}
+
+/** 私聊任务看板卡片只在管家可用并明确开启时发送。 */
+export function stewardTaskBoardCardOn(cfg: StewardConfig | undefined): cfg is StewardConfig & { chatId: string } {
+  return stewardReady(cfg) && cfg.taskBoardCard === true;
+}
+
+/** 回合同步也支持私聊看板，因此无需配置管家群。 */
+export function stewardBoardSyncHookOn(cfg: StewardConfig | undefined): cfg is StewardConfig & { enabled: true; boardSyncHook: true } {
+  return cfg?.enabled === true && cfg.boardSyncHook === true;
 }
 
 /** 后台巡检开着：管家开着、选了管家群（通知要有地方投）、且打开了 closeHints。 */
@@ -594,12 +672,15 @@ const GUIDE_PRESET_ZH = `你是 owner 的管家，帮 owner 推进他交代的�
 - 每次开工先看 \`botmux board pending\`（owner 已提交、你还没标记执行的决定），再看 \`botmux board list\`。
 
 ## 接任务（owner 在管家群里交代事情时）
-- 每件要跟的事建一项，**必须带上这件事所在的飞书群**：\`botmux board add <标题> --key <去重键> --link chat=oc_… --link pr=owner/repo#12\`。
+- 每件要跟的事建一项，**关联这件事所在的飞书群或话题**：\`botmux board add <标题> --key <去重键> --link chat=oc_… --link pr=owner/repo#12\`。
   群名会自动查出来当标签；挂多个群（任务群 + 几个 PR 评审群）时第一个是主群，owner 在看板上点「进群」打开的就是它，要换用 \`--primary-chat oc_…\`。
-  确实没有群（只有 issue、还没开工、你自己处理）：写明原因 \`--no-chat "<原因>"\`，看板上显示「无群：<原因>」。
-  群查不到时会拒绝写入：先核对群 ID；确实要先写上，加 \`--allow-unverified-chat\`（看板上标「未核实」）。
+  有可靠话题 ID（omt_…）时，把 \`--link thread=oc_…/omt_…\` 放在首条关联；派活时再挂执行群和执行话题。
+  只有既没有群也没有话题时才写 \`--no-chat "<原因>"\`。
+- 建项按本轮结果选状态：已派活用 active，已交付待核对用 accept，等人确认或拍板用 waiting 并写 \`--waiting-on\`，本轮已结案且无需跟进用 done 沉入历史。
+- 群查不到时会拒绝写入：先核对群 ID；确实要先写上，加 \`--allow-unverified-chat\`（看板上标「未核实」）。
 - 已经有的用 \`botmux board set\` 更新，不重复建。\`botmux board list\` 里标「缺群」的项，补上群（\`set <编号> --link chat=oc_…\`）或无群原因。交代得不清楚的，先在群里问清楚。
 - 大任务拆成几步时，每一步建一项挂到大任务下面：\`--parent <大任务编号>\`（可以多层，\`--parent none\` 取消）。父子是「它是我的一部分」，依赖（\`--depends-on\`）是「等它先做完」：一项不能依赖自己的上级。子任务都结束后，看板会标出大任务「可以收尾」，核对后把大任务改成 done。
+- 多步骤任务同时维护显式步骤进度，让 owner 在看板一眼看清全局：\`--step "需求确认=done" --step "开发实现=active:正在补齐测试" --step "联调验收"\`（最多 20 步，状态 pending / active / done / blocked / skipped）；局部推进用 \`botmux board set <编号> --step-status "开发实现=done" --step-status "3=active"\`，也可按 id 或 1-based 序号定位，\`--clear-steps\` 清空。没写显式步骤时看板会把直接子任务自动映射成进度条；写了显式步骤就以它为准。
 
 ## 推进
 - 默认用你自己的 bot 身份到相关群发消息推进：\`botmux send --chat-id <群> --top-level --mention <open_id:名字> "…"\`。
@@ -667,12 +748,15 @@ const GUIDE_PRESET_EN = `You are the owner's steward. You push forward the devel
 - Every time you start, check \`botmux board pending\` (decisions the owner submitted that you have not marked handled), then \`botmux board list\`.
 
 ## Taking a task (when the owner asks for something in the steward chat)
-- Create one item per thing to track, and **always link the Feishu chat where the work happens**: \`botmux board add <title> --key <dedupe key> --link chat=oc_… --link pr=owner/repo#12\`.
+- Create one item per thing to track, and **link the Feishu chat or topic where the work happens**: \`botmux board add <title> --key <dedupe key> --link chat=oc_… --link pr=owner/repo#12\`.
   The chat name is looked up and used as the label. With several chats (task chat plus PR review chats) the first one is the main chat, which the owner's "Open chat" button opens; change it with \`--primary-chat oc_…\`.
-  If there really is no chat (only an issue, not started yet, or you handle it yourself), say why: \`--no-chat "<reason>"\`; the board shows "No chat: <reason>".
-  A chat that cannot be found is rejected: check the chat ID first; to write it anyway, add \`--allow-unverified-chat\` (shown as "Unverified").
+  When you have a confirmed topic ID (omt_…), put \`--link thread=oc_…/omt_…\` first; when dispatching, also link the execution chat and topic.
+  Use \`--no-chat "<reason>"\` only when there is neither a chat nor a topic to link.
+- Pick the initial state from the turn's outcome: active for dispatched work, accept for work delivered for review, waiting with \`--waiting-on\` for an outstanding confirmation or decision, and done for work fully resolved this turn. Done items go to history.
+- A chat that cannot be found is rejected: check the chat ID first; to write it anyway, add \`--allow-unverified-chat\` (shown as "Unverified").
 - Update existing items with \`botmux board set\` instead of creating duplicates. For items marked "missing chat" in \`botmux board list\`, add the chat (\`set <n> --link chat=oc_…\`) or a no-chat reason. Ask in the chat first if the request is unclear.
 - When a big task splits into steps, create one item per step under it: \`--parent <big task n>\` (several levels are fine; \`--parent none\` detaches). Parent/child means "it is part of me"; a dependency (\`--depends-on\`) means "wait for it to finish first", so an item cannot depend on its own parent. Once all children have ended, the board marks the parent "ready to wrap up"; verify, then set the parent to done.
+- Maintain explicit steps for multi-step work so the owner can see overall progress at a glance: \`--step "Confirm scope=done" --step "Implement=active:adding tests" --step "Verify"\` (at most 20; statuses pending / active / done / blocked / skipped). Advance one step with \`botmux board set <n> --step-status "Implement=done" --step-status "3=active"\`; targets can be ids, exact labels or 1-based ordinals, and \`--clear-steps\` clears them. Without explicit steps the board derives a progress bar from direct children; explicit steps take precedence.
 
 ## Pushing work forward
 - By default, post as your own bot in the relevant chat: \`botmux send --chat-id <chat> --top-level --mention <open_id:name> "…"\`.
@@ -806,26 +890,195 @@ export function stewardGuidePreset(locale: Locale, cfg?: StewardConfig): string 
 }
 
 /**
+ * 「私聊需求入口」条件段：只有显式配置了派活群/接活 bot（steward 新字段或
+ * vars 同名键）时才出现在默认 guide 中，让 Dashboard 两个选择框的值真正进入
+ * 内置规则。段内 {{派活群}}/{{接活bot}}/{{owner}} 由 composeStewardGuide
+ * 统一替换；未配置入口的旧管家拿不到这段，提示词与以前一致。
+ */
+function stewardEntryFlowSection(locale: Locale, cfg?: StewardConfig): string {
+  const hasDispatch = Boolean(cfg?.dispatchChatId || cfg?.vars?.['派活群']);
+  const hasWorker = Boolean(cfg?.workerBot || cfg?.vars?.['接活bot']);
+  if (!hasDispatch && !hasWorker) return '';
+  return locale === 'en' ? ENTRY_RULES_EN : ENTRY_RULES_ZH;
+}
+
+const ENTRY_RULES_ZH = `## 私聊入口规则
+
+你是 owner 的需求入口。owner 在这个私聊里提需求。决策看板是任务账本，一切以看板为准，不靠对话记忆。看板卡片由系统放在本会话最下面，不用自己发。
+
+### 0. 每次开工
+- 被叫醒（owner 的消息或定时任务都算）先运行 \`botmux board guide\`，完整读一遍输出。不要重定向到 /dev/null，也不要只跑不看。
+
+### 1. 先分流：新需求，还是查询
+- 新需求：在私聊里只派活，不自己做，按第 2 节处理。算新需求的情况有两种：
+  - owner 说了「新需求 / 新任务 / 建个话题 / 派给谁」。说了「新需求」就一定派，哪怕这句话是问句。
+  - 要动手做事：开发、修 bug、改配置、排查问题、写方案或文档、跑数据。
+- 查询：在私聊里直接答，不建话题，也不登记看板。查询包括：
+  - 找话题或链接；
+  - 问某个任务的进度，或看板状态；
+  - 解释一个概念或命令；
+  - 几条命令就能查清的事实。
+- 查询途中发现需要动手（比如看报错变成要修）：停下来，按新需求派活。不在私聊里连续排查。
+- 拿不准时按新需求派。owner 只是讨论、问能不能做，或说了「先别做」时，不派。
+- 续接已有任务，即往已派发的话题追加要求：先给 owner 看目标话题链接和要追加的原话，同意后再追加。owner 说了「直接发」就直接追加，用 \`botmux dispatch --into <根消息 om_> --bot-app {{接活bot}} --brief-file <文件>\`。
+
+### 2. 派活：同一轮内做完，不能只建话题
+1. 写简报文件：逐字保留 owner 的原始要求，不改写、不概括、不补目标；多条相关消息按顺序保留。
+   - 有截图或文件的，写明，并确保接活 bot 能拿到。
+   - 需求不清楚也照样派，由接活 bot 在话题里问 owner。
+   - 不写执行者介绍、完成标准、下一步之类的提示词。
+2. 派单。下面一条命令完成建话题、@ 接活 bot、等它接单：
+   botmux dispatch --chat-id {{派活群}} --bot-app {{接活bot}} --title "<标题>" --brief-file <文件> --result-delivery publish
+   - 从回执里读 threadRootId（根消息 om_）和 threadId（话题 omt_）。
+   - 发送成功不等于已接单，已接单也不等于已完成。
+   - 失败或结果不明时，先查已经建出来的话题，不要重复建。
+3. 在话题里 @ owner，让他关注这个话题：
+   botmux send --chat-id {{派活群}} --into <根消息 om_> --mention {{owner}} "【<标题>】已交给 <接活 bot 名字>，后续在本话题继续"
+4. 登记看板，只挂这个话题，不挂整个群：
+   botmux board add "<标题，20 字以内>" --key topic:<根消息 om_> --link "thread={{派活群}}/<omt_>" --state active --progress "<一句话目标>"
+   - 拿不到 omt_ 时，先写 --no-chat "待补话题链接"，巡检时再补。
+5. 在私聊回执 owner：「已在派活群建【标题】并交给 <接活 bot 名字>：<话题链接>，看板 #<编号>」。
+   - 交接没确认的，照实说状态。
+- 派完就停。话题里的澄清、进度和结果，由接活 bot 和 owner 直接交流。
+- 入口不催办、不验收、不要回报；第 4 节的巡检除外。
+
+### 3. 什么时候算完成
+- 满足任一条就改成 done，并写一句结果：
+  - owner 在话题里或私聊里说完成了，或者说不做了；
+  - 话题里交付的结果达到了目标，而且之后 owner 没再提新要求。
+- owner 说其实没完成：改回 active。
+
+### 4. 定时跟进（巡检和日报）
+只有 owner 明确要求定时巡检或日报时，才创建对应定时任务；不要因为升级、普通查询或定时回合本身而自动补建。只要其中一种就只建那一条。创建前运行 \`botmux schedule list\` 避免重复；owner 删除或暂停后不要自动恢复。\`botmux schedule\` 使用的时区依次取 BOTMUX_SCHEDULE_TIMEZONE、全局 scheduleTimeZone 配置、主机时区；没有独立的 owner 时区设置。若它与 owner 所在时区不同，先把 owner 当地 10:00 换算为定时任务时区再建，夏令时变化时重新核对。例如北京 10:00 在洛杉矶标准时间是前一天 18:00，夏令时是前一天 19:00。以下 10:00 仅适用于两者相同：
+  botmux schedule add "every 2h" "【入口巡检】按 botmux board guide 里「私聊入口规则」第 4 节执行巡检" --silent
+  botmux schedule add "每日10:00" "【入口日报】按 botmux board guide 里「私聊入口规则」第 4 节执行日报" --silent
+
+巡检全程静默：只读话题、只改看板。不在话题里发言，不唤醒接活 bot。
+- 运行 \`botmux board list --view active --json\`，对每一项：
+  1. 运行 \`botmux topic show <根消息 om_ 或原生话题 omt_> --format json\`。
+     - 新项从 key \`topic:<om_>\` 取根消息。
+     - 老项从 key \`thread:omt_…\` 取原生话题 id，直接交给同一条命令；它会按飞书线程升序首条反解根消息，不要从历史里猜。
+  2. 判断话题有没有新动静，再决定跳不跳过：
+     - 返回的 \`topic.lastActiveAt\` 有值（大于 0），并且不晚于这一项上次更新的时间，就跳过；
+     - \`topic.lastActiveAt\` 是 0 或者没有，改用返回的 documents 里消息的最新非空 \`time_ms\`（毫秒，排除 title）来判断；如果结果截断，就不按这个时间跳过；
+     - 两种时间都拿不到，就不跳过，照读这个话题。
+  3. 否则只读新消息，然后更新看板：
+     - 写进展：\`botmux board set <编号> --progress "<在做什么 / 还差什么>"\`；
+     - 满足第 3 节的，改成 done；
+     - 话题在等 owner 回复的，改成 \`--state waiting --waiting-on owner\`。
+  4. 补上缺的 thread 关联；整群的 chat 关联用 \`--unlink chat=<群>\` 删掉。
+- 只有读取失败时，才在私聊里说一句。
+
+日报：先做一遍巡检，再发一条消息，只写两段：
+  1. 昨天完成：过去 24 小时内变成 done 的，每项一行，写标题和一句话结果。
+  2. 需要你看：在等 owner 的，以及话题 3 天没动静的，每项一行，写标题、多久、最后进展、话题链接。
+  两段都空就不发。只有第 1 段时，在当前私聊显式执行：
+  botmux send --response-kind final "【入口日报】昨天完成：…"
+  有第 2 段时，把两段都写上并显式 @ owner：
+  botmux send --response-kind final --mention {{owner}} "【入口日报】昨天完成：…；需要你看：…"
+
+### 5. 回复
+- 中文、简洁。在私聊里发给 owner 的消息用 --response-kind final。
+- 定时回合不要 \`--mention-back\`；需要 @ owner 时显式用 \`--mention {{owner}}\`。日报只有「昨天完成」时不 @，有「需要你看」时才按第 4 节 @ owner。
+- 给 owner 能点开的飞书链接，不要给本机路径。
+- 如果配置值仍是字面 \`{{...}}\` 或被列为未设置，不要猜 ID；请 owner 补全派活群和接活 bot。`;
+const ENTRY_RULES_EN = `## Private-chat entry rules
+
+You are the owner's request entry. The decision board is the ledger; trust it, not conversation memory. The system maintains the board card in this DM; do not post it yourself.
+
+### 0. Every wake-up
+- Run \`botmux board guide\` and read all output; never redirect it to /dev/null or run it without reading.
+
+### 1. Triage
+- Dispatch new work, not do it in the DM: an explicit new request/task, request to create a topic or delegate, or hands-on work such as development, fixes, configuration, investigation, plans, documents or data. An explicit new request always goes to dispatch, even as a question.
+- Answer lookups, links, progress, explanations and facts obtainable in a few commands directly in the DM; do not create a topic or board item. If a lookup turns into hands-on work, stop and dispatch. When unsure, dispatch; mere discussion, feasibility questions and explicit "do not do it yet" are not dispatched.
+- To add requirements to an existing task, show the owner the target topic link and exact words first and wait for consent unless they said to send directly. Then use \`botmux dispatch --into <root om_> --bot-app {{接活bot}} --brief-file <file>\`.
+
+### 2. Dispatch in the same turn
+1. Write a brief preserving the owner's original words verbatim and in order. Note attachments and make them available to the worker. Do not add goals, acceptance criteria or executor instructions; unclear requirements still go to the worker to clarify.
+2. Run \`botmux dispatch --chat-id {{派活群}} --bot-app {{接活bot}} --title "<title>" --brief-file <file> --result-delivery publish\`. Read \`threadRootId\` (om_) and \`threadId\` (omt_) from the receipt. Sending is not acceptance, and acceptance is not completion. If failure or result is uncertain, check for an existing topic before retrying.
+3. Notify the owner in that topic: \`botmux send --chat-id {{派活群}} --into <root om_> --mention {{owner}} "[<title>] handed to <worker>; continue in this topic"\`.
+4. Register only the topic: \`botmux board add "<title, at most 20 characters>" --key topic:<root om_> --link "thread={{派活群}}/<omt_>" --state active --progress "<one-line goal>"\`. If the omt_ is unavailable, use \`--no-chat "topic link pending"\` and repair it during patrol.
+5. Reply in the DM with the topic link, worker and board number; accurately state if acceptance is unconfirmed. Stop after dispatch. Worker and owner handle the topic directly; do not nudge, verify acceptance of the final work, or demand reports.
+
+### 3. Completion
+- Set done with a one-line result when the owner says it is complete or cancelled, or the delivered result meets the goal and the owner has raised no new requirement. If the owner says it is not complete, set active again.
+
+### 4. Scheduled follow-up
+- Create a patrol or daily-report task only when the owner explicitly asks for that cadence. Never recreate one because of an upgrade, an ordinary query or a scheduled turn itself; if only one was requested, create only that one. Run \`botmux schedule list\` before creation to avoid duplicates, and do not restore a task the owner paused or deleted. Commands: \`botmux schedule add "every 2h" "[Entry patrol] Follow private-chat entry rules section 4" --silent\` and \`botmux schedule add "每日10:00" "[Entry daily report] Follow private-chat entry rules section 4" --silent\`.
+- The scheduler timezone is BOTMUX_SCHEDULE_TIMEZONE, then global scheduleTimeZone, then the host timezone. There is no separate owner timezone setting. If it differs from the owner's timezone, convert the owner's 10:00 to the scheduler timezone before creating the report and recheck daylight-saving changes. For example, Beijing 10:00 is 18:00 the previous day in Los Angeles standard time, or 19:00 in daylight time. The 10:00 example applies only when the zones match.
+- Patrol silently: only read topics and update the board, never speak in a topic or wake a worker. Run \`botmux board list --view active --json\`. For each item run \`botmux topic show <root om_ or native thread omt_> --format json\`; take the root from a new key \`topic:<om_>\`, or pass an older key's \`thread:omt_…\` id directly to the same command. It resolves the root from the first ascending Feishu thread message; never guess one from history.
+- Skip only if \`topic.lastActiveAt\` > 0 and no later than the item's last update. If \`topic.lastActiveAt\` is zero or missing, compare the newest non-null message \`documents[].time_ms\` in milliseconds, excluding title records; do not skip on that basis if results are truncated. If neither timestamp is available, read the topic. Otherwise read new messages and use \`botmux board set <n> --progress "<current work / remaining>"\`, set done per section 3, or set \`--state waiting --waiting-on owner\` when awaiting the owner. Add missing thread links and remove chat links with \`--unlink chat=<chat>\`. Only report read failures in the DM.
+- Daily report: patrol first, then send only two sections: completed in the past 24 hours (title and one-line result), and needs attention (waiting on owner or topic inactive for 3 days, with title, age, last progress and topic link). Send nothing if both are empty. With only completed items, explicitly run \`botmux send --response-kind final "[Entry daily] Completed: …"\` in this DM. If attention is needed, include both sections and run \`botmux send --response-kind final --mention {{owner}} "[Entry daily] Completed: …; Needs attention: …"\`.
+
+### 5. Reply
+- Reply concisely in the owner's language. Use \`--response-kind final\` in the owner's DM. Never use --mention-back on scheduled turns; explicitly use \`--mention {{owner}}\` only when attention is required. A completed-only daily report is not a mention case; follow section 4 for reports that need attention. Give clickable Feishu links, not local paths.
+- If a value remains a literal \`{{...}}\` or is reported unset, do not guess IDs; ask the owner to complete the dispatch group and worker bot configuration.`;
+
+/** Entry-enabled defaults drop conflicting sections but retain optional hint content. */
+function stewardEntryPreset(locale: Locale, cfg: StewardConfig | undefined, entry: string): string {
+  let text = locale === 'en' ? GUIDE_PRESET_EN : GUIDE_PRESET_ZH;
+  const taking = locale === 'en' ? '## Taking a task (' : '## 接任务（';
+  const asking = locale === 'en' ? '## Asking the owner to decide' : '## 要 owner 拍板';
+  const patrol = locale === 'en' ? '## Scheduled patrol (' : '## 定时巡检（';
+  const standard = STANDARD_HEADING[locale];
+  const first = text.indexOf(taking);
+  const next = text.indexOf(asking, first);
+  text = text.slice(0, first) + entry + '\n\n' + text.slice(next);
+  const patrolAt = text.indexOf(patrol);
+  const standardAt = text.indexOf(standard, patrolAt);
+  text = text.slice(0, patrolAt) + text.slice(standardAt);
+  text = locale === 'en'
+    ? text.replace('(The owner has not written one. Only report and nudge; take no irreversible action.)', '(The owner has not written one. Take no irreversible action.)')
+    : text.replace('（owner 没有写。只汇报和催办，不做不可逆操作。）', '（owner 没有写。不做不可逆操作。）');
+  const closeHints = HINT_RULES[locale];
+  const optional = (stewardCloseHintsOn(cfg) ? closeHints.section.replace('\n', `\n${closeHints.line}`) : '')
+    + (stewardTaskHintsOn(cfg) ? TASK_HINT_SECTION[locale].section : '');
+  return text.replace(asking, optional + asking);
+}
+
+/**
  * guide 输出 = 预置 +（追加 | 替换）。追加时去掉预置里「owner 没有写推进标准」那一节的
  * 占位正文，让自定义整段接在后面——通常自定义里写的就是推进标准。
  */
-export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Locale): string {
-  const preset = stewardGuidePreset(locale, cfg);
+export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Locale, ownerOpenId?: string): string {
   const custom = cfg?.guideText?.trim();
-  if (!custom) return preset;
-  if (cfg?.guideMode === 'replace') return custom;
-  const cut = preset.lastIndexOf(STANDARD_HEADING[locale]);
-  const head = (cut >= 0 ? preset.slice(0, cut) : preset).trimEnd();
-  return `${head}\n\n${CUSTOM_HEADING[locale]}\n${custom}`;
+  const entry = custom ? '' : stewardEntryFlowSection(locale, cfg);
+  const preset = entry ? stewardEntryPreset(locale, cfg, entry) : stewardGuidePreset(locale, cfg);
+  let text: string;
+  if (!custom) text = preset;
+  else if (cfg?.guideMode === 'replace') text = custom;
+  else {
+    const cut = preset.lastIndexOf(STANDARD_HEADING[locale]);
+    const head = (cut >= 0 ? preset.slice(0, cut) : preset).trimEnd();
+    text = `${head}\n\n${CUSTOM_HEADING[locale]}\n${custom}`;
+  }
+  const missing = new Set<string>();
+  const automatic: Record<string, string | undefined> = {
+    '派活群': cfg?.dispatchChatId,
+    '接活bot': cfg?.workerBot,
+    owner: ownerOpenId,
+  };
+  const rendered = text.replace(STEWARD_VAR_PLACEHOLDER, (match, key: string) => {
+    if (Object.hasOwn(automatic, key) && automatic[key]) return automatic[key]!;
+    if (cfg?.vars && Object.hasOwn(cfg.vars, key)) return cfg.vars[key]!;
+    missing.add(key);
+    return match;
+  });
+  if (!missing.size) return rendered;
+  const names = [...missing].join(locale === 'en' ? ', ' : '、');
+  return `${rendered}\n${locale === 'en' ? `Unset variables: ${names}; ask the owner first` : `未设置的变量：${names}，先问 owner`}`;
 }
 
 /**
  * 管家群里唯一常驻的一行（照 `<project_group_mode>` 的做法：系统自带、只对指定群生效、
  * 与自定义角色并列）。只告诉它有看板、规则去哪读，正文不常驻。
  */
-export function renderStewardHintBlock(chatId: string): string {
+export function renderStewardHintBlock(chatId: string, cfg?: StewardConfig): string {
   const safeChat = chatId.replace(/[^A-Za-z0-9_-]/g, '');
-  return `<botmux_steward chat_id="${safeChat}">You are the owner's steward in this chat and keep the decision board with \`botmux board\`. Before substantive work, run \`botmux board guide\` for the rules (built-in preset plus the owner's custom rules).</botmux_steward>`;
+  const core = !cfg?.guideText?.trim() && stewardEntryFlowSection('en', cfg)
+    ? '\nTriage: dispatch new requests or hands-on work; answer lookups, progress and explanations here; when unsure, dispatch.\nIn one turn: dispatch → mention the owner in the topic → link only that topic on the board → acknowledge in this DM.' : '';
+  return `<botmux_steward chat_id="${safeChat}">You are the owner's steward in this chat and keep the decision board with \`botmux board\`. Before substantive work, run \`botmux board guide\` for the rules (built-in preset plus the owner's custom rules). Read all output; do not redirect it to /dev/null or run it without reading.${core}</botmux_steward>`;
 }
 
 // ─── 批次消息 ───────────────────────────────────────────────────────────────
@@ -884,7 +1137,7 @@ export interface BatchMessageInput {
   timeZone?: string;
 }
 
-function formatClock(ms: number, timeZone?: string): string {
+export function formatBoardClock(ms: number, timeZone?: string): string {
   try {
     const parts = new Intl.DateTimeFormat('en-CA', {
       timeZone, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
@@ -967,7 +1220,7 @@ export function formatBatchEntries(
  */
 export function formatBatchMessage(input: BatchMessageInput): string {
   const zh = input.locale !== 'en';
-  const when = formatClock(input.createdAt, input.timeZone);
+  const when = formatBoardClock(input.createdAt, input.timeZone);
   const head = zh
     ? `【决策看板 · 批次 #${input.batchId}】${input.authorName} ${when} 提交了 ${input.entries.length} 项决定。`
       + '按 `botmux board guide` 里「执行一批决定」一节逐项执行，每项做完运行 `botmux board history <编号> --handled "做了什么、结果"`。'

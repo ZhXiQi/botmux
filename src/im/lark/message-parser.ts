@@ -1310,7 +1310,7 @@ function renderPostCodeBlock(node: any): string {
   const lang = normalizeFenceLanguage(node.language ?? node.lang);
   const longestFence = Math.max(2, ...[...code.matchAll(/`+/g)].map(m => m[0].length));
   const fence = '`'.repeat(longestFence + 1);
-  return `\n${fence}${lang}\n${code}\n${fence}\n`;
+  return `${fence}${lang}\n${code}\n${fence}`;
 }
 
 function renderPostNode(node: any, numberer?: ImgNumberer, onMentionName?: (name: string) => void): string {
@@ -1327,7 +1327,7 @@ function renderPostNode(node: any, numberer?: ImgNumberer, onMentionName?: (name
     if (typeof node.user_name === 'string' && node.user_name.trim()) onMentionName?.(node.user_name);
     return `@${node.user_name ?? 'unknown'}`;
   }
-  if (node.tag === 'code_block') return renderPostCodeBlock(node);
+  if (node.tag === 'code_block') return `\n${renderPostCodeBlock(node)}\n`;
   if (node.tag === 'media') {
     const resource = mediaResource(node);
     return resource ? resourcePlaceholder(resource, numberer) : '[视频]';
@@ -1345,8 +1345,24 @@ function renderPostNode(node: any, numberer?: ImgNumberer, onMentionName?: (name
   return '';
 }
 
-function joinPostNodeText(parts: string[]): string {
-  return parts.join('').replace(/\n{3,}/g, '\n\n').trim();
+function joinPostNodeText(nodes: any[], render: (node: any) => string): string {
+  const rendered = nodes.map(node => (node?.tag === 'code_block'
+    ? { code: renderPostCodeBlock(node) }
+    : { text: render(node) }));
+  // Collapse extra blank lines in prose only: a code block keeps the blank
+  // lines the sender typed. A fenced block starts and ends with backticks, so
+  // no newline run spans one.
+  let out = '';
+  let prose = '';
+  for (const part of rendered) {
+    if (!('code' in part)) {
+      prose += part.text;
+      continue;
+    }
+    out += `${prose}\n`.replace(/\n{3,}/g, '\n\n') + part.code;
+    prose = '\n';
+  }
+  return (out + prose.replace(/\n{3,}/g, '\n\n')).trim();
 }
 
 /** Placeholder for inbound voice messages. The daemon's audio-transcribe hook
@@ -1363,8 +1379,8 @@ export function extractAuthoredMessageText(msgType: string, rawContent: string, 
   const { title, content } = resolvePostBody(JSON.parse(rawContent));
   const body = content.map(paragraph => {
     const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
-    return joinPostNodeText(nodes.filter(node => !['img', 'image', 'file', 'media', 'audio'].includes(node?.tag))
-      .map(node => renderPostNode(node)));
+    return joinPostNodeText(nodes.filter(node => !['img', 'image', 'file', 'media', 'audio'].includes(node?.tag)),
+      renderPostNode);
   }).filter(Boolean).join('\n');
   return title ? `${title}\n${body}` : body;
 }
@@ -1384,7 +1400,7 @@ function extractTextContent(msgType: string, rawContent: string, mentions?: RawE
       const body = content
         .map((paragraph: any[]) => {
           const nodes = Array.isArray(paragraph) ? paragraph : [paragraph];
-          return joinPostNodeText(nodes.map((node: any) => renderPostNode(node, numberer, onMentionName)));
+          return joinPostNodeText(nodes, node => renderPostNode(node, numberer, onMentionName));
         })
         .filter(Boolean)
         .join('\n');
@@ -1831,6 +1847,8 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
     for (const tagText of extractCardHeaderTagTexts(card.header)) {
       parts.push(`[标签: ${tagText}]`);
     }
+    const linkUrl = cardLinkUrl(card.card_link);
+    if (linkUrl) parts.push(`[卡片链接: ${linkUrl}]`);
 
     // v2 cards nest elements under `body`; fall back to legacy top-level.
     const rootElements = Array.isArray(card.body?.elements)
@@ -1999,6 +2017,16 @@ const RESOLVED_TEXT_KEY = '__botmux_card_text__';
 /** Renderer-produced names surviving beside the merged card text. */
 const RESOLVED_MENTION_NAMES_KEY = '__botmux_card_mention_names__';
 
+export function hasResolvedCardText(content: unknown): boolean {
+  if (typeof content !== 'string' || !content.includes(RESOLVED_TEXT_KEY)) return false;
+  try {
+    const parsed = JSON.parse(content);
+    return typeof parsed?.[RESOLVED_TEXT_KEY] === 'string';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Marker for sub-cards Lark renders only client-side (collapsible panels,
  * lazy "展开" sections). Neither `im.message.get` representation returns their
@@ -2058,6 +2086,13 @@ function normalizeForDedup(s: string): string {
     .replace(/[，,：:。.\[\]()（）|/、]/g, '');
 }
 
+/** Extract the URL from a renderer-emitted card-link metadata line. The line
+ *  shape is deliberately narrow so arbitrary A body links are never mistaken
+ *  for card_link metadata. */
+function cardLinkFromLine(line: string): string | undefined {
+  return line.trim().match(/^\[卡片链接: (\S+)\]$/)?.[1];
+}
+
 /** Find the value Format A rendered for a `label:` field — the text after the
  *  first occurrence of the label up to the line end. Returns '' if not found. */
 function findLabelValue(strippedA: string, label: string): string {
@@ -2097,9 +2132,13 @@ export function mergeCardText(textA: string, textB: string): string {
   // representations. B remains authoritative for the single card title, while
   // tags are an exact-value union: if B renders one tag and A renders a second,
   // neither fact may disappear merely because both share the same metadata kind.
-  const metadataKind = (line: string): 'card' | 'tag' | undefined => {
+  // card_link is the same shape of fact: only Format A carries it, so preserve
+  // that exact field when B has no link for the same card — and never promote
+  // arbitrary URLs from A's body text into link metadata.
+  const metadataKind = (line: string): 'card' | 'tag' | 'link' | undefined => {
     if (/^\[卡片(?::[^\]]+)?\]$/.test(line.trim())) return 'card';
     if (/^\[标签:[^\]]+\]$/.test(line.trim())) return 'tag';
+    if (cardLinkFromLine(line) !== undefined) return 'link';
     return undefined;
   };
   const bHasCardMetadata = baseLines.some(line => metadataKind(line) === 'card');
@@ -2109,6 +2148,11 @@ export function mergeCardText(textA: string, textB: string): string {
       .map(normalizeForDedup)
       .filter(Boolean),
   );
+  const bLinkMetadata = new Set(
+    baseLines
+      .map(cardLinkFromLine)
+      .filter((url): url is string => url !== undefined),
+  );
   const seenMetadata = new Set<string>();
   const missingMetadata = a.split('\n').filter(line => {
     const kind = metadataKind(line);
@@ -2116,6 +2160,7 @@ export function mergeCardText(textA: string, textB: string): string {
     const key = normalizeForDedup(line);
     if (kind === 'card' && bHasCardMetadata) return false;
     if (kind === 'tag' && bTagMetadata.has(key)) return false;
+    if (kind === 'link' && bLinkMetadata.has(cardLinkFromLine(line)!)) return false;
     if (!key || seenMetadata.has(key)) return false;
     seenMetadata.add(key);
     return true;
@@ -2136,6 +2181,7 @@ export function mergeCardText(textA: string, textB: string): string {
   });
   const missingCards = missingMetadata.filter(line => metadataKind(line) === 'card');
   const missingTags = missingMetadata.filter(line => metadataKind(line) === 'tag');
+  const missingLinks = missingMetadata.filter(line => metadataKind(line) === 'link');
   if (missingCards.length > 0) filled.unshift(...missingCards);
   if (missingTags.length > 0) {
     let lastCardIndex = -1;
@@ -2143,6 +2189,13 @@ export function mergeCardText(textA: string, textB: string): string {
       if (metadataKind(filled[index]) === 'card') lastCardIndex = index;
     }
     filled.splice(lastCardIndex + 1, 0, ...missingTags);
+  }
+  if (missingLinks.length > 0) {
+    let lastMetadataIndex = -1;
+    for (let index = 0; index < filled.length; index++) {
+      if (metadataKind(filled[index])) lastMetadataIndex = index;
+    }
+    filled.splice(lastMetadataIndex + 1, 0, ...missingLinks);
   }
 
   // One honest marker if A carried sub-cards Lark only renders client-side.
@@ -2257,7 +2310,7 @@ const BOTMUX_INTERNAL_CARD_ACTIONS: ReadonlySet<string> = new Set([
   'close', 'disconnect', 'export_text', 'get_write_link', 'open_local_cli',
   'open_local_terminal', 'refresh_screenshot', 'restart', 'resume',
   'retry_last_task', 'takeover', 'term_action', 'toggle_display',
-  'toggle_stream', 'toggle_keys_panel',
+  'toggle_stream', 'toggle_keys_panel', 'pin_more_actions',
   'tui_keys', 'tui_text_input', 'voice_summary',
   'reply_card_menu', 'reply_model_pick', 'session_model_pick', 'session_effort_pick', 'session_effort_apply', 'models_default_pick', 'models_default_effort_pick', 'reply_menu_cancel',
   // pendingRepo gates
@@ -2274,6 +2327,8 @@ const BOTMUX_INTERNAL_CARD_ACTIONS: ReadonlySet<string> = new Set([
   // tmux upgrade owner card
   'tmux_upgrade_run', 'tmux_upgrade_switch_now', 'tmux_upgrade_switch_idle',
   'tmux_upgrade_switch_idle_cancel', 'tmux_upgrade_noop',
+  // host CLI runtime upgrade owner card
+  'cli_runtime_upgrade_run',
 ]);
 
 /** True when the button is one of botmux's own callback buttons. Primary
@@ -2381,6 +2436,18 @@ function extractCardHeaderTagTexts(header: unknown): string[] {
     }
   }
   return result;
+}
+
+/** Exact card_link URL (Lark's share/article card root field). Reads only the
+ *  documented four-endpoint object — never scans arbitrary element JSON — and
+ *  returns the first non-empty platform value, so a card whose default `url`
+ *  is empty still keeps a usable link with its original query string intact.
+ *  Exported so merge-forward's recovery pass uses the same four-endpoint rule
+ *  instead of duplicating it. */
+export function cardLinkUrl(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const link = value as Record<string, unknown>;
+  return firstNonEmptyString(link.url, link.pc_url, link.android_url, link.ios_url);
 }
 
 /** Newlines become `<br>` so a single value cannot split the reconstructed

@@ -4,6 +4,7 @@ import type { CodexServiceTier } from '../../services/codex-service-tier.js';
 import type { DebugModelCapabilities } from './model-catalog-json.js';
 import type { BackgroundTaskSignals, CodexBridgeEvent } from '../../services/codex-transcript.js';
 import type { BackendType } from '../backend/types.js';
+import type { ProgramStatusEvent } from '../../utils/idle-detector.js';
 
 export interface PtyHandle {
   /** `false` means the backend rejected the write before it could confirm
@@ -109,6 +110,8 @@ export type RunnerSubmissionDisposition =
  * ignore it; runner-based adapters use the immutable botmux/Lark turn id to
  * keep protocol ids separate from reply-routing ids. */
 export interface WriteInputContext {
+  /** Original user-visible text only. Never reconstruct from the prompt. */
+  displayText?: string;
   turnId?: string;
   /** Commit worker-side turn/write state after the adapter's pre-write input
    * checks, immediately before the actual paste. A pre-write refusal therefore
@@ -128,6 +131,9 @@ export interface WriteInputContext {
   trustedCaller?: TrustedCaller;
   /** codex-app only: this turn is authorized to steer into an active turn. */
   codexAppSteerable?: true;
+  /** Optional local image file paths for runner adapters that load and encode
+   *  vision attachments directly at the runner boundary (avoiding base64 over tmux). */
+  localImages?: readonly string[];
   /** Asked right before each submit key: has the CLI's input surface been
    *  taken over meanwhile — TRAE's question page popping up between the paste
    *  and its Enter — so the key would answer that page instead of submitting?
@@ -179,7 +185,7 @@ export interface SkillDeliveryCapability {
 export interface McpGatewayInstallSpec {
   /** Stable CLI-global config file that receives the single `botmux` entry. */
   readonly configPath: string;
-  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json';
+  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json' | 'qoder-json' | 'onlyloops-json';
 }
 
 /** UTF-8 budget for a first prompt baked into launch argv.
@@ -230,6 +236,7 @@ export interface CliLaunchResolution {
 
 /** Options for {@link CliAdapter.detectModels}. */
 export interface CliModelDetectionOptions {
+  readonly dshProfile?: string;
   /** Effective process environment after inheritance and configured overlays. */
   env?: NodeJS.ProcessEnv;
   /** Botmux-owned global/Bot overlay promoted through Claude's --settings. */
@@ -294,6 +301,8 @@ export interface CliAdapter {
     workingDir?: string;
     /** CLI-native session id used for resume when it differs from botmux's session id. */
     resumeSessionId?: string;
+    /** Report the exact native resume target emitted in this launch's arguments. */
+    onResumeTarget?: (sessionId: string) => void;
     /** Maintenance resume with no new input: suppress automatic recap/inference
      *  and require the original thread where the adapter supports strict resume. */
     quietResume?: boolean;
@@ -363,6 +372,10 @@ export interface CliAdapter {
     /** Claude Code only: prompt-cache lifetime written into the process-level
      *  `--settings` as `promptCacheTtl` (global ⊕ bot `promptCache`). */
     promptCacheTtl?: import('../../services/prompt-cache-policy.js').PromptCacheTtl;
+    /** Claude Code only: opt-in MCP isolation from the bot's `claudeCode`
+     *  block. When strict, the adapter emits `--strict-mcp-config` and an
+     *  `--mcp-config` allowlist. Absent = today's launch, unchanged. */
+    claudeCodeIsolation?: import('../../services/claude-mcp-isolation-policy.js').ClaudeCodeMcpIsolationConfig;
     /** transcript-only: this session is a solo chat (owner + this bot). Drops
      *  the identity routing_rules (no other bot to route to). Ignored for
      *  'send'. */
@@ -393,6 +406,15 @@ export interface CliAdapter {
      *  others ignore. Note the accepted set is per-CLI: `ultra` is codex/traex
      *  only — Claude Code rejects it with a warning, so its adapter filters. */
     reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+    /** Qoder-only persisted intent; takes precedence over the legacy Codex
+     * field only in the qodercli adapter. Other adapters ignore this field. */
+    qoderReasoningEffort?: import('../../services/qoder-model-catalog.js').QoderReasoningEffort;
+    /** Qoder only: true when an inherited preference may be omitted on an
+     * incompatible model; explicit topic pin effort must fail observably. */
+    reasoningEffortOptional?: boolean;
+    /** Claude Code only: this session's live-card Advisor choice
+     *  (services/claude-advisor-session.ts). Other adapters ignore it. */
+    claudeAdvisor?: import('../../services/claude-advisor-session.js').ClaudeAdvisorLaunch;
     /** Codex App only: whether its runner may use the bare local
      * `codex debug models` catalogue when a missing-thread resume falls back to
      * a fresh thread/start. False for wrappers, Codex profiles and remote
@@ -406,6 +428,13 @@ export interface CliAdapter {
     modelBackendVariant?: 'standard' | 'max';
     /** When true, do not add adapter-default flags that bypass CLI approvals or disable sandboxing. */
     disableCliBypass?: boolean;
+    /** Qoder CLI only: startup permission mode ('default' | 'acceptEdits' | 'auto' | 'dontAsk' | 'yolo').
+     *  Subject to `disableCliBypass` as a hard ceiling (never emits 'yolo' when disableCliBypass is true). */
+    qoderPermissionMode?: string;
+    /** True when spawning an unattended workflow-node session. Adapters that support
+     *  configurable startup permission modes (Qoder) use this to avoid stalling on
+     *  interactive Ask cards unless `disableCliBypass` explicitly caps elevation. */
+    workflowNodeSession?: boolean;
     /** Version of the CLI binary this spawn will run ("1.17.11", "2.1.4", …), as
      *  last probed by the daemon (`getCurrentCliVersion`). Adapters use it to gate
      *  flags that only newer releases accept — passing an unknown flag makes some
@@ -439,6 +468,8 @@ export interface CliAdapter {
      *  Set only for adapters declaring `sandboxSessionDir` and only when that
      *  sandbox is on; the adapter must point its CLI at it. */
     sandboxSessionDir?: string;
+    /** True when this launch runs inside the throwaway COW scratch sandbox. */
+    scratchMode?: boolean;
     /** True when this session runs under per-bot read isolation (the worker
      *  wraps the whole CLI process in a Seatbelt sandbox). Adapters use it for
      *  isolation-specific spawn tweaks only (e.g. Codex forwards its env to
@@ -488,6 +519,11 @@ export interface CliAdapter {
     envUnset?: readonly string[];
     /** Extra arguments passed to the CLI via CLI_EXTRA_ARGS or configuration. */
     extraArgs?: string[];
+    /** Additional workspace directories explicitly allowed for this session
+     *  (e.g. validated directory entries from `sandboxPaths.readWrite` /
+     *  `readOnly`). Adapters whose CLI supports multi-directory workspace flags
+     *  (such as Qoder CLI `--add-dir`) forward sanitized entries; others ignore it. */
+    additionalDirs?: readonly string[];
     /** Explicit project trust override passed down to adapters with trust policies. */
     trustOverride?: boolean;
     /** Project trust state from session context if resolved. */
@@ -788,7 +824,7 @@ export interface CliAdapter {
   readonly skillsDir?: string;
 
   /** Optional: resolve the effective global skills directory for a spawn's
-   *  child env override (e.g. per-bot `ATOMCODE_HOME`/`HOME` or `envUnset`).
+   *  child env override (e.g. per-bot `ATOMCODE_HOME`/`QODER_CONFIG_DIR`/`HOME` or `envUnset`).
    *  Used by zero-prompt preflight so an isolated home is neither falsely
    *  rejected nor skipped when contaminated. */
   resolveSkillsDir?(opts: { baseEnv?: NodeJS.ProcessEnv; env?: NodeJS.ProcessEnv; envUnset?: readonly string[] }): string | undefined;
@@ -1130,6 +1166,16 @@ export interface CliAdapter {
    *  combine with `programStatusSubmitAwaitsBusy`. */
   readonly programStatusFollowsInputCycle?: boolean;
 
+  /** Every input this CLI accepts reports OSC 7501 `working` (or `blocked`)
+   *  within moments, so once the CLI has reported program status this spawn,
+   *  a write followed by no busy report was not taken. The submit-failure
+   *  chain then stops reading plain PTY output (status line refreshes, idle
+   *  repaints, OSC reports themselves) as evidence that the input is still
+   *  being processed. Only set for CLIs verified not to defer the busy report
+   *  past the deferred recheck window (e.g. a cold bootstrap that queues input
+   *  before reporting anything). */
+  readonly programStatusProvesSubmitStart?: boolean;
+
   /** While OSC 7501 reports `blocked` (an approval dialog owns the input),
    *  queued input is not typed ahead into the running turn: Enter would pick
    *  the dialog's default answer. It goes in after the turn's terminal report,
@@ -1146,6 +1192,19 @@ export interface CliAdapter {
    *  work beyond the botmux turn (Codex keeps active goals and pending
    *  follow-ups `working`) and that have an exact transcript terminal. */
   readonly programStatusYieldsToTranscriptTerminal?: boolean;
+
+  /** Optional adapter-level normalization applied to an incoming OSC 7501
+   *  status event before `IdleDetector.observeProgramStatus` consumes it.
+   *  Translates CLI-specific protocol quirks (such as a non-modal footer hint
+   *  emitted as `blocked`) into canonical botmux program-status semantics
+   *  without leaking CLI-private phrasing into `IdleDetector` or downstream
+   *  worker gates. Returning `{ action: 'clear-root' }` retracts only the root
+   *  record (preserving any active child/subtask records and `evictedBusyIds`);
+   *  returning `null` ignores the event. */
+  normalizeProgramStatusEvent?(
+    event: ProgramStatusEvent,
+    ctx?: { getCurrentScreen?: () => string },
+  ): ProgramStatusEvent | { readonly action: 'clear-root'; readonly app?: string } | null;
 
   /** A structured terminal closes the business turn but does not by itself
    *  prove the PTY composer is writable. On an authoritative local screen,
@@ -1343,13 +1402,23 @@ export interface CliAdapter {
   /** Absolute paths (files or dirs) this adapter needs visible READ-ONLY inside
    *  the file sandbox — distinct from `authPaths`, which are bound READ-WRITE.
    *  Use this for host state the CLI only READS (e.g. traex/coco's first-run
-   *  migration done-markers at the ~/.trae root): exposing them read-only lets
+   *  migration done-markers at the TRAE root): exposing them read-only lets
    *  the CLI see them without widening the writable surface to sibling
    *  hook/plugin/skill code. Wired into the fs-policy `readonlyRoots` channel
    *  (→ readOnly rule). `~`-expanded + existence-filtered by the worker, so
    *  listing a path absent on this host is a no-op. Missing/empty → nothing extra
    *  exposed. Return ONLY paths safe to reveal read-only (never credentials). */
   sandboxReadonlyPaths?(env?: NodeJS.ProcessEnv): readonly string[];
+
+  /** One read-only DIRECTORY whose canonical identity must be revalidated after
+   *  realpath. Linux additionally opens that exact identity in the final launch
+   *  helper with O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK and gives bwrap `--ro-bind-fd`, closing the check→exec replacement
+   *  window for PTY and persistent backends alike. macOS Seatbelt remains a
+   *  path policy: generation-side identity checks reject replacement during
+   *  canonicalization, but a same-user writer can still race the later spawn.
+   *  Missing → no grant; symlinks/non-directories and identity changes fail
+   *  closed. Keep this out of the ordinary realpath-based readonlyRoots channel. */
+  sandboxPinnedReadonlyPath?(env?: NodeJS.ProcessEnv): string | undefined;
 
   /** Single FILES (never directories) the CLI must be able to open read-write
    *  inside the oncall file sandbox even though their parent dir stays hidden
@@ -1409,6 +1478,9 @@ export interface CliAdapter {
     /** The env the CLI will run with (worker env + per-bot env), for adapters
      *  whose session store moves with it (KIMI_CODE_HOME). */
     env?: NodeJS.ProcessEnv;
+    /** True when the session runs inside a full-root COW scratch overlay whose
+     *  transcripts live inside the overlay rather than the host data root. */
+    scratchMode?: boolean;
   }): boolean | undefined;
 
   /** Optional: discover sessions resumable from this CLI's on-disk transcript
@@ -1431,6 +1503,10 @@ export interface CliAdapter {
      *  store scan return only that session and are not bounded by the display
      *  `limit`; the display-cap listing calls omit it. */
     targetId?: string;
+    /** Optional working directory filter for adapters whose store is keyed by project. */
+    workingDir?: string;
+    /** Optional explicit config/data directory override (takes precedence over `env`). */
+    configDir?: string;
   }): Promise<ResumableSession[]>;
 
   /** Optional CLI version command override. Defaults to `[resolvedBin, '--version']`. */
@@ -1464,6 +1540,8 @@ export interface CliAdapter {
    *  by the daemon. Undefined means this adapter has no proven native rename
    *  command and must never receive a best-guess slash command. */
   buildSessionRenameCommand?(title: string): string;
+  /** Runner control frame (including delimiter). Never type as a TUI command. */
+  buildSessionRenameFrame?(title: string, sessionId: string, requestId: string): string;
 
   /** Where the native rename typed by `buildSessionRenameCommand` stands, read
    *  from the backend's current viewport (and cursor when the backend reports
@@ -1480,12 +1558,14 @@ export interface CliAdapter {
     command: string,
   ): SessionRenameSurface;
 
-  /** Armed right before `command` is typed; the probe turns true once the CLI
-   *  durably recorded that exact title for `cliSessionId` (Codex/TRAE
-   *  `session_index.jsonl`). Missing native identity must disable the probe:
-   *  a same-title record from another thread is not evidence. A matching
-   *  receipt can settle an empty or unrecognised composer, never an occupied
-   *  one or an exact command still waiting in the composer. */
+  /** Armed right before `command` is typed; the live probe turns true once the
+   *  CLI appends a non-empty title for `cliSessionId` (Codex/TRAE
+   *  `session_index.jsonl`). The exact thread id and pre-write byte baseline are
+   *  the execution receipt; terminal input may rewrite the title. An explicit
+   *  `fromByte: 0` historical recovery scan still requires a normalized title.
+   *  Missing native identity must disable either probe. A matching receipt can
+   *  settle an empty or unrecognised composer, never an occupied one or an exact
+   *  command still waiting in the composer. */
   watchSessionRename?(
     command: string,
     context: {
@@ -1533,9 +1613,15 @@ export interface StructuredBridgeDrainResult {
   /** Byte offset of the last fully parsed line; hand it back as the next `offset`. */
   newOffset: number;
   pendingTail: string;
+  /** Cursor preamble result; `skip` means no real rollout read occurred
+   *  (missing/unreadable/shrunk). Used by fail-closed stale recovery. */
+  readKind?: 'read' | 'idle' | 'skip';
   /** Driver-owned incremental state. The worker hands it back verbatim as
    *  {@link StructuredBridgeDrainContext.state} and never looks inside. */
   state?: unknown;
+  /** Driver re-anchored into a new byte coordinate system (Antigravity).
+   *  Recovery must discard old-generation byte-floor comparisons. */
+  reanchored?: boolean;
   /** Background tasks started / stopped in this byte range (Grok). */
   backgroundTasks?: BackgroundTaskSignals;
 }
@@ -1555,6 +1641,10 @@ export interface StructuredBridgeDrainContext {
   flushTrailingFinal?: boolean;
   /** Candidate observed by a quiet viewport probe (Antigravity only). */
   expectedTrailingFinal?: { uuid: string; offset: number };
+  /** Known CLI-native scheduled daemon task IDs restored from the durable
+   *  anchor store or observed earlier in this session, so a restarted worker
+   *  still recognizes their wakeups even after baselining to EOF. */
+  knownScheduledTaskIds?: ReadonlySet<string>;
   /** Number of turns the ATTRIBUTION QUEUE currently holds as started with no
    *  terminal yet, measured by the worker immediately before the drain.
    *  Drivers whose user and final records live in SEPARATE files (doubao:
@@ -1611,7 +1701,7 @@ export interface StructuredBridgeSpec {
   readonly stateCommit?: 'drain' | 'ingest';
   /** Transcript discovery. Lookups by session id are tried before pid. */
   readonly locate: {
-    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string): string | undefined;
+    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string, adapterSessionId?: string): string | undefined;
     /** Absent for drivers addressed only by id (oh-my-pi, ebsd). */
     byPid?(pid: number, nativeSessionDir?: string): string | undefined;
   };
@@ -1648,7 +1738,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

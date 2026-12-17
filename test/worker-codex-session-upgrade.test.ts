@@ -53,6 +53,10 @@ function harness() {
     // exercise legacy IPC, so the identifier must exist and be unset — `with`
     // throws ReferenceError on a name the scope object does not carry at all.
     workerSessionEventScope: undefined,
+    // settleRestartAttemptOnReady carries these worker globals on its success
+    // receipt. Codex upgrade fixtures are cold spawns without a TraeX home.
+    lastSpawnPersistentReattach: false,
+    confirmedSpawnTraeHome: undefined,
     isCodexAppCliId,
     lastInitConfig: {
       cliId: 'codex', cliSessionId: threadId, sessionId: 'botmux-session',
@@ -70,6 +74,9 @@ function harness() {
     replacementSpawnInProgress: false,
     rawInputRestartGate: false,
     cliSpawnGeneration: 9,
+    // R16 stable restart-episode token state read/mutated by autoUpgradeCodex.
+    restartEpisodeSeq: 0,
+    activeRestartEpisode: 0,
     intentionalRestartBackend: undefined,
     awaitingFirstPrompt: false,
     isPromptReady: true,
@@ -90,6 +97,12 @@ function harness() {
     // Captured unconditionally at every flush entry; unused while the fence
     // above stays disarmed.
     webTerminalInputGeneration: 0,
+    // The late-startup first-input replay fence reads this per-generation
+    // one-shot at the top of the real flushPending. These Codex upgrade
+    // scenarios never arm it; a plain-object `with(state)` throws
+    // ReferenceError on a name absent from state (Bun partition), so model
+    // the module global as unset.
+    lateStartupFirstInputReplay: null,
     // No writable web terminal exists in these Codex upgrade scenarios, so the
     // paste-uncertainty gate must never hold a flush.
     webTerminalInputWireDirty: () => false,

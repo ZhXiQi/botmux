@@ -21,6 +21,7 @@
  *   - 展示：`CLI_SELECT_OPTIONS`（扁平，web 下拉 + 非 TTY 回退）/ `CLI_SELECT_TREE`（级联，终端 TUI）
  *   - 解析：`resolveCliSelection(key)` → `{ cliId, wrapperCli? }`（纯映射，无副作用）
  */
+import { isTMatesSelection, TMATES_WRAPPER } from '../adapters/tmates/selection.js';
 import { CLI_ID_CHOICES, CLI_OPTIONS } from './bot-config-editor.js';
 import type { CliId } from '../adapters/cli/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
@@ -171,6 +172,10 @@ const TTADK_VARIANTS: ReadonlyArray<CliSelectOption> = [
   TTADK_X_CLAUDE, TTADK_X_CODEX, TTADK_X_OPENCODE, TTADK_X_COCO, TTADK_X_CURSOR,
 ];
 
+const TMATES: CliSelectOption = {
+  key: 'tmates', label: 'TMates Managed Agent', cliId: 'remote-runner', wrapperCli: TMATES_WRAPPER,
+};
+
 /** 顶层 CLI 之外、纯 wrapperCli 网关分组（不对应任何原生 cliId），追加到树/列表末尾。 */
 const EXTRA_GATEWAY_GROUPS: ReadonlyArray<CliSelectGroup> = [
   { key: 'cjadk', label: 'CJADK', children: CJADK_VARIANTS },
@@ -212,6 +217,7 @@ export const CLI_SELECT_TREE: ReadonlyArray<CliSelectGroup> = [
     return [{ key: o.id, label: o.label, option: { key: o.id, label: o.label, cliId: o.id } }];
   }),
   ...EXTRA_GATEWAY_GROUPS,
+  { key: TMATES.key, label: TMATES.label, option: TMATES },
 ];
 
 /**
@@ -235,6 +241,7 @@ export const CLI_SELECT_OPTIONS: ReadonlyArray<CliSelectOption> = [
   }),
   ...CJADK_VARIANTS,
   ...TTADK_VARIANTS,
+  TMATES,
 ];
 
 const OPTION_BY_KEY: ReadonlyMap<string, CliSelectOption> = new Map(
@@ -263,7 +270,7 @@ export function selectionKeyForBot(cliId: string, wrapperCli?: string, cliLaunch
     if (match) return match.key;
   }
   if (wrapperCli && wrapperCli.trim()) {
-    const match = CLI_SELECT_OPTIONS.find((o) => o.wrapperCli === wrapperCli.trim());
+    const match = CLI_SELECT_OPTIONS.find((o) => o.wrapperCli === wrapperCli.trim() && (o !== TMATES || o.cliId === cliId));
     if (match) return match.key;
   }
   return cliId;
@@ -381,15 +388,17 @@ const BOTMUX_CODEX_AUTO_RECAP_RE = /^tui\.auto_recap=(?:true|false)$/;
  * 是否为 botmux 注入、必须**转运**到真 Codex 的 root config 覆盖：
  *  - `shell_environment_policy.*` 会话/身份/读隔离覆盖（aiden 经 shim 文件回注，cjadk 改 --config）；
  *  - `service_tier` / `tui.auto_recap` 两条进程级 root 覆盖（aiden 网关拒收裸 `-c`，同样走 shim
- *    文件；cjadk 的 `code` 子命令会把裸 `-c` 吞成 `--command`，同样要改 `--config`）。
- * 与「可直接丢弃」的 botmux `-c`（更新检查/nudge/cwd 信任）分开：这两类丢掉了会静默
- * 关掉用户选的加速档或恢复期弹窗抑制，故一律转运。
+ *    文件；cjadk 的 `code` 子命令会把裸 `-c` 吞成 `--command`，同样要改 `--config`）；
+ *  - fresh 启动的 cwd 信任预置（aiden 同样走 shim；v3 禁止交互确认兜底，不能再剥掉）。
+ * 与「可直接丢弃」的 botmux `-c`（更新检查/nudge）分开：这些值丢掉了会静默
+ * 关掉用户选的加速档、恢复期弹窗抑制或目录预信任，故一律转运。
  */
 function isBotmuxCodexTransportedConfigValue(value: string | undefined): boolean {
   return !!value && (
     isBotmuxCodexShellEnvConfigValue(value)
     || BOTMUX_CODEX_SERVICE_TIER_RE.test(value)
     || BOTMUX_CODEX_AUTO_RECAP_RE.test(value)
+    || BOTMUX_CODEX_CWD_TRUST_RE.test(value)
   );
 }
 
@@ -404,8 +413,8 @@ function isBotmuxCodexConfigValue(value: string | undefined): boolean {
     // 否则 aiden 网关会拒收裸 `-c` 直接启动失败。
     || value === 'notice.hide_rate_limit_model_nudge=true'
     // codex 适配器对 fresh 启动注入的 cwd 信任预置（projects 内联表，见
-    // codex.ts codexCwdTrustOverrideArgs）。aiden 网关拒收裸 `-c` → 剥掉（信任弹窗
-    // 退回 worker 的文案识别兜底）；cjadk 改写成 --config 透传给真 codex 继续生效。
+    // codex-family-trust.ts）。aiden 经 shim 文件回注；cjadk 改写成 --config
+    // 透传给真 codex，二者都不经过网关的裸 -c 入口。
     || BOTMUX_CODEX_CWD_TRUST_RE.test(value)
   );
 }
@@ -482,10 +491,9 @@ const AIDEN_CODEX_REASONING_CONFIG = new RegExp(
  *  - the exact Botmux reasoning config → extracted for the shim env;
  *  - shell_environment_policy overrides (BOTMUX_* session vars, identity
  *    ZDOTDIR/BASH_ENV/SESSION_DATA_DIR, read-isolation inherit) AND the
- *    service_tier / tui.auto_recap root overrides → extracted for the shim
- *    config FILE so they still reach the REAL codex (tool shells, or the
- *    process config itself);
- *  - other Botmux-injected `-c` (update/nudge suppressions, cwd-trust) and
+ *    service_tier / tui.auto_recap / cwd-trust root overrides → extracted for
+ *    the shim config FILE so they still reach the REAL codex;
+ *  - other Botmux-injected `-c` (update/nudge suppressions) and
  *    `--dangerously-bypass-hook-trust` / `--settings` → dropped (Aiden cannot
  *    carry them and has its own handling/fallbacks);
  *  - everything else (including any user-owned `-c key=val`) → forwarded as-is.
@@ -563,6 +571,26 @@ export function isTtadkWrapper(wrapperCli: string | undefined): boolean {
   return wrapperIdentityTokens(wrapperCli)[0] === 'ttadk';
 }
 
+/**
+ * Whether `wrapperCli` names a built-in managed gateway launcher
+ * (`aiden`, `ttadk`, `cjadk`, `tmates`) rather than a user-supplied custom
+ * local wrapper (e.g. `codex-w -c model_provider=llmgw`). Managed gateways may
+ * replace child env or rewrite/strip CLI args, so per-bot home redirection
+ * cannot assume transparent env propagation through them.
+ */
+export function isManagedGatewayWrapper(
+  cliId: string | undefined,
+  wrapperCli: string | undefined,
+): boolean {
+  const trimmed = wrapperCli?.trim();
+  if (!trimmed) return false;
+  const identity = wrapperIdentityTokens(trimmed);
+  return isAidenWrapper(identity)
+    || isTtadkWrapper(trimmed)
+    || isCjadkWrapper(identity)
+    || (!!cliId && isTMatesSelection(cliId, trimmed));
+}
+
 /** ttadk 该子命令是否接受 `-m <model>`（CoCo 等 requiresManagedModel=false 的不接受）。非 ttadk 前缀返回 false。 */
 export function ttadkAcceptsModel(wrapperCli: string | undefined): boolean {
   const tokens = wrapperIdentityTokens(wrapperCli);
@@ -576,6 +604,12 @@ export interface WrappedLaunchOptions {
    * 用 {@link TTADK_DEFAULT_MODEL} 兜底；不接受 -m 的子命令（CoCo）忽略此项。
    */
   readonly ttadkModel?: string;
+  /**
+   * When true and {@link ttadkModel} is unset/blank, emit `--default-model`
+   * instead of pinning `-m TTADK_DEFAULT_MODEL` (`glm-5.1`). Callers probe
+   * host `ttadk code --help` so older `ttadk` binaries keep the `-m` fallback.
+   */
+  readonly ttadkUseDefaultModelFlag?: boolean;
   /** Effective PATH inherited by the wrapper process. */
   readonly childPath?: string;
   /** Resolved underlying Codex executable, used by the Aiden reasoning shim. */
@@ -617,20 +651,31 @@ export interface WrappedLaunch {
  * 单一事实源：spawn（{@link buildTtadkLaunch}）与 session-closed 卡片的手动 resume
  * 命令（{@link decorateResumeForWrapper}）都用它，保证两处的 ttadk 启动形态一致。
  */
-function ttadkPrefixArgs(tokens: ReadonlyArray<string>, ttadkModel: string | undefined): string[] {
+function ttadkPrefixArgs(
+  tokens: ReadonlyArray<string>,
+  ttadkModel: string | undefined,
+  ttadkUseDefaultModelFlag = false,
+): string[] {
   // tokens = ['ttadk', '<子命令>', ...(罕见的额外前缀 token)]
   const sub = tokens[1];
   const out: string[] = [];
   if (sub) out.push(sub);
   if (sub && !TTADK_NO_MODEL_SUBCOMMANDS.has(sub)) {
-    out.push('-m', (ttadkModel ?? '').trim() || TTADK_DEFAULT_MODEL);
+    const explicit = (ttadkModel ?? '').trim();
+    if (explicit) {
+      out.push('-m', explicit);
+    } else if (ttadkUseDefaultModelFlag) {
+      out.push('--default-model');
+    } else {
+      out.push('-m', TTADK_DEFAULT_MODEL);
+    }
   }
   out.push('--skip-check');
   return [...out, ...tokens.slice(2)];
 }
 
 /**
- * ttadk 启动构造：`ttadk <子命令> [-m <model>] --skip-check <CLI 参数…>`。
+ * ttadk 启动构造：`ttadk <子命令> [-m <model>|--default-model] --skip-check <CLI 参数…>`。
  * CLI 参数 bare 透传（ttadk code 命令 allowUnknownOption + enablePositionalOptions），无需 `--`。
  * 模型由调用方从 bot.model 传入（见 worker.ts），故不写死在 wrapperCli 里、可在 dashboard 动态改。
  */
@@ -639,8 +684,12 @@ function buildTtadkLaunch(
   cliArgs: ReadonlyArray<string>,
   binResolver: (bin: string) => string,
   ttadkModel: string | undefined,
+  ttadkUseDefaultModelFlag = false,
 ): { bin: string; args: string[] } {
-  return { bin: binResolver(tokens[0]), args: [...ttadkPrefixArgs(tokens, ttadkModel), ...cliArgs] };
+  return {
+    bin: binResolver(tokens[0]),
+    args: [...ttadkPrefixArgs(tokens, ttadkModel, ttadkUseDefaultModelFlag), ...cliArgs],
+  };
 }
 
 /**
@@ -659,8 +708,8 @@ export function ttadkConfigModelChoices(wrapperCli: string | undefined): string[
  *   - args = 前缀其余 token + CLI 参数（aiden `aiden x <cli>` 形态会先经
  *     {@link stripWrapperUnsafeArgs} 剥掉 botmux 注入、aiden 拒收的 `--settings`/`-c`；
  *     `aiden x codex` 由 {@link rewriteAidenCodexArgs} 单遍分类：reasoning 与
- *     shell_environment_policy 会话/身份覆盖抽出后经 PATH shim（Aiden 内部 exec 真
- *     Codex 那一跳）回注，其余 botmux `-c` 丢弃，用户 `-c` 原样透传；
+ *     shell_environment_policy / service_tier / auto_recap / cwd-trust 覆盖抽出后经 PATH shim
+ *     回注，其余 botmux `-c` 丢弃，用户 `-c` 原样透传；
  *     cjadk `cjadk <agent>` 形态走 {@link rewriteCjadkCodexConfigArgs} 把 codex 注入的 `-c`
  *     改写成 cjadk 不会吞掉的 `--config`）
  *   - ttadk 网关走专门分支注入 `-m <model> --skip-check`（见 {@link buildTtadkLaunch}）
@@ -688,7 +737,9 @@ export function buildWrappedLaunch(
   const tokens = parseWrapperCli(wrapperCli);
   if (tokens.length === 0) return { bin: '', args: [...cliArgs] };
   const identity = wrapperIdentityTokens(wrapperCli);
-  if (identity[0] === 'ttadk') return buildTtadkLaunch(tokens, cliArgs, binResolver, opts.ttadkModel);
+  if (identity[0] === 'ttadk') {
+    return buildTtadkLaunch(tokens, cliArgs, binResolver, opts.ttadkModel, opts.ttadkUseDefaultModelFlag);
+  }
   if (identity[0] === 'aiden' && identity[1] === 'x' && identity[2] === 'codex') {
     const { reasoningEffort, shellConfigs, forwardedArgs } = rewriteAidenCodexArgs(cliArgs);
     // The PATH shim is required whenever something must reach the REAL codex
@@ -757,13 +808,13 @@ export function buildWrappedLaunch(
 export function decorateResumeForWrapper(
   cmd: string,
   wrapperCli: string | undefined,
-  opts: { ttadkModel?: string } = {},
+  opts: { ttadkModel?: string; ttadkUseDefaultModelFlag?: boolean } = {},
 ): string {
   if (!wrapperCli || !wrapperCli.trim()) return cmd;
   const rest = cmd.replace(/^\S+\s*/, ''); // 去掉首个 token（底层 bin 名）
   if (isTtadkWrapper(wrapperCli)) {
     const tokens = parseWrapperCli(wrapperCli);
-    const prefix = [tokens[0], ...ttadkPrefixArgs(tokens, opts.ttadkModel)].join(' ');
+    const prefix = [tokens[0], ...ttadkPrefixArgs(tokens, opts.ttadkModel, opts.ttadkUseDefaultModelFlag)].join(' ');
     return `${prefix} ${rest}`.trimEnd();
   }
   return `${wrapperCli.trim()} ${rest}`.trimEnd();

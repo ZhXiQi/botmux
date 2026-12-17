@@ -38,7 +38,7 @@ vi.mock('../src/bot-registry.js', async importOriginal => {
 
 const mockIsInChat = vi.fn(async () => true);
 vi.mock('../src/services/groups-store.js', () => ({
-  isInChat: (...args: any[]) => mockIsInChat(...args),
+  botInChat: (...args: any[]) => mockIsInChat(...args),
 }));
 
 vi.mock('../src/services/oncall-store.js', () => ({
@@ -131,7 +131,7 @@ vi.mock('../src/core/session-manager.js', async importOriginal => ({
 }));
 
 function ownerAwareFollowUpBuilder(actual: typeof import('../src/core/session-manager.js')) {
-  return (...args: Parameters<typeof actual.buildFollowUpCliInput>) => args[2]?.trustedCaller?.requestUserOpenId
+  return (...args: Parameters<typeof actual.buildFollowUpCliInput>) => args[2]?.sender
     ? actual.buildFollowUpCliInput(...args)
     : mockBuildFollowUpCliInput(...args);
 }
@@ -292,6 +292,22 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(mockBuildFollowUpCliInput.mock.calls.at(-1)?.[2]).toMatchObject({ cliId: 'codex', cliPathOverride: undefined });
   });
 
+  it.each([false, true])('checks the original template ID when targeting an existing thread (dryRun %s)', async dryRun => {
+    const ds = existingDs();
+    ds.session.entryAgentHit = { source: 'feishu-mention', groupChatId: CHAT,
+      agent: { kind: 'template', agentId: 'ag_original' }, cliId: 'codex', model: null };
+    const activeSessions = new Map([[sessionKey(ROOT, APP), ds]]);
+    const req = { ...request(), options: { dryRun } };
+    const deps = { larkAppId: APP, activeSessions, connectorAgent: {
+      kind: 'explicit-template' as const, alias: 'review', agentId: 'ag_other',
+    } };
+    expect(await triggerSessionTurn(req, deps)).toMatchObject({ ok: false, errorCode: 'agent_template_conflict' });
+    expect(mockForkWorker).not.toHaveBeenCalled();
+    deps.connectorAgent.agentId = 'ag_original';
+    expect(await triggerSessionTurn(req, deps)).toMatchObject({ ok: true });
+    expect(mockCreateSession).not.toHaveBeenCalled();
+  });
+
   it('fails before creating a topic or session if its configured agent template is gone', async () => {
     const result = await triggerSessionTurn(request({ rootMessageId: undefined }), {
       larkAppId: APP, activeSessions: new Map(), connectorAgent: { kind: 'template', agentId: 'deleted-template' },
@@ -350,6 +366,58 @@ describe('triggerSessionTurn rootMessageId target', () => {
     });
     expect(result).toMatchObject({ ok: false, errorCode: 'owner_unresolved' });
     expect(mockForkWorker).not.toHaveBeenCalled();
+  });
+
+  it('delivers private Dashboard input to the original worker with multiple operators and no bot owner', async () => {
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: APP, larkAppSecret: 'fixture', cliId: 'codex-app', allowedUsers: ['ou_staff_a', 'ou_staff_b'],
+    }]))[0]!);
+    const worker = { send: vi.fn() };
+    const ds = existingDs({ worker: worker as any });
+    ds.session.cliId = 'codex-app';
+    const req: TriggerRequest = {
+      source: { type: 'ui', connectorId: 'duty-sessions' },
+      target: { kind: 'turn', botId: APP, sessionId: ds.session.sessionId },
+      envelope: { format: 'text', sourceName: '值班人员', trusted: false },
+      instruction: 'private clue',
+      presentation: { topicMessage: null, thinking: 'hidden' },
+    };
+    const result = await triggerSessionTurn(req, {
+      larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
+    }, { stableTurnId: 'trg_duty_history_fixture', dashboardOperator: { sender: { openId: 'ou_staff_b', type: 'user' } } });
+    expect(result.ok).toBe(true);
+    const [input] = worker.send.mock.calls[0]!;
+    expect(input.codexAppInput.text).toBe(req.instruction);
+    expect(input.content).toContain('<botmux_http_response_mode>');
+    expect(JSON.stringify(input.codexAppInput)).toContain('ou_staff_b');
+    expect(JSON.stringify(input.codexAppInput)).toContain(ROOT);
+    expect(input.trustedCaller).toBeUndefined();
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
+  it('rejects a named co-manager turn during queued activation instead of tailing it', async () => {
+    registerBot(parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: APP, larkAppSecret: 'fixture', cliId: 'codex-app', allowedUsers: ['ou_staff_a', 'ou_staff_b'],
+    }]))[0]!);
+    const worker = { send: vi.fn() };
+    const ds = existingDs({ worker: worker as any, initialStartPending: true });
+    ds.session.cliId = 'codex-app';
+    Object.assign(ds.session, { queuedActivationPending: true, queuedActivationToken: 'tok', queuedActivationInput: { content: 'OPENING' } });
+    const req: TriggerRequest = {
+      source: { type: 'ui', connectorId: 'duty-sessions' },
+      target: { kind: 'turn', botId: APP, sessionId: ds.session.sessionId },
+      envelope: { format: 'text', sourceName: '值班人员', trusted: false },
+      instruction: 'co-manager clue',
+      presentation: { topicMessage: null, thinking: 'hidden' },
+    };
+    const result = await triggerSessionTurn(req, {
+      larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
+    }, { stableTurnId: 'trg_duty_history_comanager_gate', dashboardOperator: { sender: { openId: 'ou_staff_b', type: 'user' } } });
+    expect(result).toMatchObject({ ok: false, errorCode: 'session_not_runnable' });
+    expect(worker.send).not.toHaveBeenCalled();
+    expect(mockQueuedTailAdmission).not.toHaveBeenCalled();
+    expect(ds.session.queuedActivationTail).toBeUndefined();
   });
 
   describe('owner identified by union_id', () => {
@@ -545,7 +613,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
-  it('starts a duty response budget at worker start and preserves a late-final sink after timeout', async () => {
+  it.each(['success', 'failure'])('acknowledges %s private input immediately and waits for the actual worker outcome', async role => {
     vi.useFakeTimers();
     try {
       const owner = 'ou_fixture_owner';
@@ -561,31 +629,62 @@ describe('triggerSessionTurn rootMessageId target', () => {
       request.source = { type: 'ui', connectorId: 'duty-sessions' };
       request.instruction = 'long queued private task';
       request.presentation = { topicMessage: null, thinking: 'hidden' };
-      request.options = { waitForFinalOutput: true, timeoutMs: 1500 };
+      request.options = { waitForFinalOutput: true, timeoutMs: 300_000 };
       const turnId = 'trg_duty_history_queued_budget';
       const onLateFinalOutput = vi.fn();
+      const onLateFailure = vi.fn();
       const result = triggerSessionTurn(request, {
         larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
-      }, { stableTurnId: turnId, operatorCorrection: true, persistInputHistory: false, onLateFinalOutput });
+      }, { stableTurnId: turnId, operatorCorrection: true, persistInputHistory: false, onLateFinalOutput, onLateFailure });
       await vi.waitFor(() => expect(ds.pendingWaitPromises?.get(turnId)).toBeDefined());
       const waiter = ds.pendingWaitPromises!.get(turnId)!;
-      let settled = false;
-      void result.then(() => { settled = true; });
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(settled).toBe(false);
+      await expect(result).resolves.toMatchObject({ ok: true, action: 'queued', triggerId: turnId });
+      await vi.advanceTimersByTimeAsync(600_000);
       expect(waiter.started).toBe(false);
-
+      const timers = vi.getTimerCount();
       waiter.start!();
-      await vi.advanceTimersByTimeAsync(1499);
-      expect(settled).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
-      await expect(result).resolves.toMatchObject({ ok: false, errorCode: 'wait_timeout' });
+      expect(vi.getTimerCount()).toBe(timers);
+      await vi.advanceTimersByTimeAsync(3_600_000);
       expect(ds.pendingWaitPromises!.get(turnId)).toBe(waiter);
-      expect(waiter).toMatchObject({ started: true, expired: true });
       expect(onLateFinalOutput).not.toHaveBeenCalled();
+      expect(onLateFailure).not.toHaveBeenCalled();
+      if (role === 'success') {
+        waiter.resolve('late answer');
+        expect(onLateFinalOutput).toHaveBeenCalledWith('late answer');
+      } else {
+        const error = new Error('worker exited');
+        waiter.reject!(error);
+        expect(onLateFailure).toHaveBeenCalledWith(error);
+      }
+      expect(ds.pendingWaitPromises!.has(turnId)).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
 
-      waiter.resolve('late answer');
-      expect(onLateFinalOutput).toHaveBeenCalledWith('late answer');
+  it.each(['trg_duty_draft', 'trg_http_wait'])('preserves the caller deadline for %s', async turnId => {
+    vi.useFakeTimers();
+    try {
+      const ds = existingDs({ worker: { send: vi.fn() } as any });
+      const req = ownerRequest();
+      delete req.actor;
+      req.options = { waitForFinalOutput: true, timeoutMs: 1000 };
+      const draft = turnId === 'trg_duty_draft';
+      const sink = vi.fn();
+      const result = triggerSessionTurn(req, {
+        larkAppId: APP, activeSessions: new Map([[sessionKey(ROOT, APP), ds]]),
+      }, { stableTurnId: turnId, ...(draft ? { onLateFinalOutput: sink, onLateFailure: vi.fn() } : {}) });
+      await vi.waitFor(() => expect(ds.pendingWaitPromises?.has(turnId)).toBe(true));
+      const waiter = ds.pendingWaitPromises!.get(turnId)!;
+      if (draft) {
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(waiter.started).toBe(false);
+        waiter.start!();
+      }
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(result).resolves.toMatchObject({ ok: false, errorCode: 'wait_timeout' });
+      if (draft) {
+        waiter.resolve('draft reply');
+        expect(sink).toHaveBeenCalledWith('draft reply');
+      }
       expect(ds.pendingWaitPromises!.has(turnId)).toBe(false);
     } finally { vi.useRealTimers(); }
   });
@@ -720,7 +819,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
     const ds = activeSessions.get(sessionKey(ROOT, APP));
     expect(ds?.scope).toBe('thread');
     expect(ds?.session.rootMessageId).toBe(ROOT);
-    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:') }, mockRememberLastCliInput.mock.calls.at(-1)?.[3]);
+    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3]);
     expect(mockRememberLastCliInput.mock.calls.at(-1)?.[3]).toEqual(expect.any(String));
   });
 
@@ -843,6 +942,81 @@ describe('triggerSessionTurn rootMessageId target', () => {
       expect(res.triggerId).toMatch(/^trg_runas_/);
       expect(ds.session.replyTargets?.[res.triggerId!]?.senderOpenId).toBe(PERSON);
       expect(mockSendMessage).not.toHaveBeenCalled();
+    });
+
+    const webhookRequest = (person: boolean, target: Partial<TriggerRequest['target']>, options: TriggerRequest['options']): TriggerRequest => {
+      const req = runAsRequest(target, options);
+      if (!person) delete req.runAs;
+      return req;
+    };
+    const webhookDeps = (person: boolean, activeSessions: Map<string, DaemonSession>) => person
+      ? { ...deps(activeSessions), verifiedUserWebhook: true, webhookChatScope: [CHAT], webhookWorkingDir: true }
+      : { larkAppId: APP, activeSessions, webhookWorkingDir: true };
+
+    it.each([
+      { target: {}, key: 'om_new_topic' },
+      { target: { rootMessageId: ROOT }, key: ROOT },
+    ])('opens a webhook session in its requested directory with and without a person ($key)', async ({ target, key }) => {
+      const dir = mkdtempSync(join(tmpdir(), 'trigger-webhook-wd-'));
+      try {
+        for (const person of [true, false]) {
+          const activeSessions = new Map<string, DaemonSession>();
+          const res = await triggerSessionTurn(webhookRequest(person, target, { workingDir: dir }), webhookDeps(person, activeSessions));
+          expect(res).toMatchObject({ ok: true });
+          expect(activeSessions.get(sessionKey(key, APP))!.session.workingDir).toBe(dir);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it.each([true, false])('delivers a webhook into an existing session only when the requested directory matches (person: %s)', async person => {
+      const current = mkdtempSync(join(tmpdir(), 'trigger-webhook-current-'));
+      const other = mkdtempSync(join(tmpdir(), 'trigger-webhook-other-'));
+      try {
+        const send = vi.fn();
+        const ds = existingDs({ worker: { send } as any, workingDir: current });
+        const services = webhookDeps(person, new Map([[sessionKey(ROOT, APP), ds]]));
+        for (const target of [{ rootMessageId: ROOT }, { chatId: undefined, sessionId: 'sess_existing' }]) {
+          for (const dryRun of [false, true]) {
+            expect(await triggerSessionTurn(webhookRequest(person, target, { workingDir: other, dryRun }), services))
+              .toMatchObject({ ok: false, errorCode: 'bad_request', error: expect.stringContaining('existing session sess_existing') });
+          }
+        }
+        expect(send).not.toHaveBeenCalled();
+        expect(await triggerSessionTurn(webhookRequest(person, { rootMessageId: ROOT }, { workingDir: current }), services))
+          .toMatchObject({ ok: true });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(await triggerSessionTurn(webhookRequest(person, { rootMessageId: ROOT }, { workingDir: other }),
+          { ...services, webhookWorkingDir: false })).toMatchObject({ ok: true });
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(ds.workingDir).toBe(current);
+      } finally {
+        rmSync(current, { recursive: true, force: true });
+        rmSync(other, { recursive: true, force: true });
+      }
+    });
+
+    it.each([{ scope: [CHAT] }, { scope: [] }])('admits an existing session inside the trusted connector scope $scope', async ({ scope }) => {
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      const result = await triggerSessionTurn(runAsRequest({ sessionId: 'sess_existing' }), {
+        ...deps(new Map([[sessionKey(ROOT, APP), ds]])), verifiedUserWebhook: true, webhookChatScope: scope,
+      });
+      expect(result.ok).toBe(true);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect((send.mock.calls[0]![0] as PendingCliInput).trustedCaller?.requestUserOpenId).toBe(PERSON);
+    });
+
+    it('rejects a sessionId outside the connector scope even when the supplied chatId is allowed', async () => {
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      const result = await triggerSessionTurn(runAsRequest({ chatId: 'oc_allowed', sessionId: 'sess_existing' }), {
+        ...deps(new Map([[sessionKey(ROOT, APP), ds]])), verifiedUserWebhook: true, webhookChatScope: ['oc_allowed'],
+      });
+      expect(result).toMatchObject({ ok: false, errorCode: 'chat_not_allowed' });
+      expect(admit).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
     });
 
     it('keeps the verified person and the untrusted webhook event on the same turn', async () => {
@@ -2017,7 +2191,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
     const ds = activeSessions.get(sessionKey(CHAT, APP));
     expect(ds?.scope).toBe('chat');
     expect(ds?.session.externalTriggerTopicless).toBe(true);
-    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:') }, mockRememberLastCliInput.mock.calls.at(-1)?.[3]);
+    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3]);
     expect(mockRememberLastCliInput.mock.calls.at(-1)?.[3]).toEqual(expect.any(String));
   });
 
@@ -2292,6 +2466,46 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(ds.session.model).toBe('frozen-model');
     expect(ds.spawnModelOverride).toBeUndefined();   // no per-trigger override either
     expect(ds.session.reasoningEffort).toBe('low');
+  });
+
+  it.each([[false,false],[false,true],[true,false],[true,true]])('aborts on a failed async recheck before write-ahead and releases only a fresh reservation (existing=%s, offline=%s)', async (existing,offline) => {
+    const send = vi.fn(), beforeDispatch = vi.fn();
+    const ds = existingDs({worker:{killed:false,send} as any,workerGeneration:7});
+    const activeSessions = new Map<string, DaemonSession>();
+    const key = sessionKey(ROOT, APP);
+    if (existing) activeSessions.set(key, ds);
+    const result = await triggerSessionTurn(request(), { larkAppId: APP, activeSessions }, {
+      stableTurnId: 'member_gate', beforeDispatch,
+      recheckBeforeDispatch: async () => { await Promise.resolve(); if (offline) throw new Error('offline'); return false; },
+    });
+    expect(result).toMatchObject({ok:false,errorCode:offline ? 'run_as_unresolved' : 'run_as_not_allowed'});
+    expect(activeSessions.get(key)).toBe(existing ? ds : undefined);
+    expect(beforeDispatch).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(mockForkWorker).not.toHaveBeenCalled();
+  });
+
+  it('never reserves a cold wake for human followers before the last membership check', async () => {
+    const key = sessionKey(ROOT, APP);
+    const activeSessions = new Map<string, DaemonSession>();
+    const human = existingDs({worker:{killed:false, send:vi.fn()} as any});
+    const req = request();
+    req.presentation = {topicMessage:null};
+    const beforeDispatch = vi.fn();
+    const result = await triggerSessionTurn(req, {larkAppId:APP,activeSessions}, {
+      stableTurnId:'cold_wake', beforeDispatch,
+      recheckBeforeDispatch: async () => {
+        await Promise.resolve();
+        if (!activeSessions.has(key)) activeSessions.set(key,human);
+        return false;
+      },
+    });
+    expect(result).toMatchObject({ok:false,errorCode:'run_as_not_allowed'});
+    expect(activeSessions.get(key)).toBe(human);
+    expect(mockCreateSession).not.toHaveBeenCalled();
+    expect(mockCloseSession).not.toHaveBeenCalled();
+    expect(beforeDispatch).not.toHaveBeenCalled();
+    expect(mockForkWorker).not.toHaveBeenCalled();
   });
 
   it('uses an internal stable turn id without changing the public trigger schema', async () => {
@@ -2924,7 +3138,7 @@ describe('triggerSessionTurn suppressFinalOutput (loud connector opt-in)', () =>
     const ds = activeSessions.get(sessionKey(ROOT, APP))!;
     expect(ds.suppressedTriggerFinalTurns).toBeUndefined();
     // Loud delivery carries the same input owner without enabling suppression.
-    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:') }, mockRememberLastCliInput.mock.calls.at(-1)?.[3]);
+    expect(mockForkWorker).toHaveBeenCalledWith(ds, { content: expect.stringContaining('new:'), enqueuedAt: expect.any(Number) }, mockRememberLastCliInput.mock.calls.at(-1)?.[3]);
     expect(mockRememberLastCliInput.mock.calls.at(-1)?.[3]).toEqual(expect.any(String));
   });
 

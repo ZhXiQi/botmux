@@ -1,4 +1,6 @@
-import { executableLinks } from '../../utils/executable-links.js';
+import { executableDirectoryPath, executableLinks } from '../../utils/executable-links.js';
+import { mountsAtOrUnder } from '../../utils/mounts.js';
+export { mountsAtOrUnder } from '../../utils/mounts.js';
 /**
  * Linux file sandbox: bwrap DIRECT mode (fs-policy three-tier whitelist).
  *
@@ -30,10 +32,11 @@ import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
-import { accessForPath, compileToBwrap, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
-import { bwrapExecutable, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { accessForPath, canonicalizeUserAllowRules, compileToBwrap, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
+import { bwrapExecutable, bwrapSupportsDisableUserns, bwrapSupportsRoBindFd, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
 import { CA_BUNDLE_ENV_KEYS, PROXY_ENV_KEYS } from '../../utils/child-env.js';
-import { isStandaloneBinary } from '../../core/self-spawn.js';
+import { isStandaloneBinary, resolveEntrySpawn } from '../../core/self-spawn.js';
 import { isCoreOnlyProcess } from '../../core/runtime-mode.js';
 import { linuxIsolationLaunch, linuxIsolationLaunchViaArgsFile } from '../../core/linux-isolation.js';
 import {
@@ -577,6 +580,53 @@ function canonical(p: string): string {
   try { return realpathSync(p); } catch { return p; }
 }
 
+export interface SandboxPinnedReadonlyDirectory {
+  /** Canonical source and in-sandbox destination. */
+  path: string;
+  /** Exact decimal dev/inode identity captured before canonicalization. */
+  device: string;
+  inode: string;
+}
+
+/** Injectable filesystem sequence for the canonicalization identity check, so
+ * the lstat→realpath→stat replacement window is testable without a real race. */
+export interface PinnedDirectoryFsDeps {
+  lstat?: typeof lstatSync;
+  realpath?: typeof realpathSync;
+  stat?: typeof statSync;
+}
+
+/** Validate a real directory and prove realpath still names the same object.
+ * Linux subsequently reopens this identity in the final launch helper with
+ * O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK and mounts the resulting fd, so a replacement at any later check→exec boundary fails.
+ * Darwin uses the returned canonical path directly (avoiding another realpath),
+ * but Seatbelt has no fd equivalent: replacement after this check remains a
+ * documented same-user-writer boundary. */
+export function resolveSandboxPinnedReadonlyDirectory(
+  path: string,
+  deps: PinnedDirectoryFsDeps = {},
+): SandboxPinnedReadonlyDirectory | undefined {
+  const lstat = deps.lstat ?? lstatSync;
+  const realpath = deps.realpath ?? realpathSync;
+  const stat = deps.stat ?? statSync;
+  let expected: import('node:fs').BigIntStats;
+  try {
+    expected = lstat(path, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  if (!expected.isDirectory()) {
+    throw new Error(`[file-sandbox] pinned read-only path is not a real directory: ${path}`);
+  }
+  const canonicalPath = realpath(path);
+  const observed = stat(canonicalPath, { bigint: true });
+  if (!observed.isDirectory() || observed.dev !== expected.dev || observed.ino !== expected.ino) {
+    throw new Error(`[file-sandbox] pinned read-only directory changed during canonicalization: ${path}`);
+  }
+  return { path: canonicalPath, device: expected.dev.toString(), inode: expected.ino.toString() };
+}
+
 /** Absolute path to this build's compiled cli.js (dist/cli.js), derived from
  *  this module's own location (dist/adapters/backend/sandbox.js → ../../cli.js).
  *
@@ -1035,34 +1085,6 @@ function entryExistsNoFollow(path: string): boolean {
   try { lstatSync(path); return true; } catch { return false; }
 }
 
-function decodeMountinfoPath(raw: string): string {
-  return raw.replace(/\\([0-7]{3})/g, (_m, oct: string) => String.fromCharCode(parseInt(oct, 8)));
-}
-
-/** Mount points AT or BELOW `root` in this process's mount namespace (the host
- *  namespace for the daemon and workers — botmux never unshares mounts there),
- *  deepest first. null = cannot tell (Linux without a readable mountinfo):
- *  callers that are about to delete must then treat the tree as mounted. Only
- *  Linux scratch puts host-side mounts into a session tree; elsewhere botmux
- *  creates none, so other platforms answer "none". */
-export function mountsAtOrUnder(rootInput: string): string[] | null {
-  if (process.platform !== 'linux') return [];
-  let raw: string;
-  try { raw = readFileSync('/proc/self/mountinfo', 'utf8'); } catch { return null; }
-  // mountinfo lists canonical paths; a symlinked prefix must not hide a mount.
-  let root = rootInput;
-  try { root = realpathSync(rootInput); } catch { /* absent: lexical */ }
-  const prefix = root.endsWith('/') ? root : `${root}/`;
-  const out: string[] = [];
-  for (const line of raw.split('\n')) {
-    const separator = line.indexOf(' - ');
-    if (separator < 0) continue;
-    const mountPoint = decodeMountinfoPath(line.slice(0, separator).split(' ')[4] ?? '');
-    if (mountPoint === root || mountPoint.startsWith(prefix)) out.push(mountPoint);
-  }
-  return out.sort((a, b) => b.length - a.length);
-}
-
 /** Remove the known-empty mode-000 mask before recursive traversal. rmdir
  * needs write permission on its parent, not read permission on the mask itself.
  * Keep the mask mode unchanged and never follow a replacement symlink.
@@ -1254,6 +1276,16 @@ export function sandboxTarOptions(inherited: string | undefined, uid: number | u
   return current ? `${current} --no-same-owner` : '--no-same-owner';
 }
 
+/** bwrap 没有 --clearenv，子进程会继承 worker/tmux 环境；显式 --setenv 固定物理数据根或 --unsetenv 清除继承值。 */
+export function bwrapLarkCliDataDirArgs(dataDir: string | null | undefined): string[] {
+  return dataDir?.startsWith('/')
+    ? ['--setenv', 'LARKSUITE_CLI_DATA_DIR', dataDir]
+    : ['--unsetenv', 'LARKSUITE_CLI_DATA_DIR'];
+}
+
+const warnedUsernsFallbackPaths = new Set<string>();
+const warnedRoBindFdFallbackPaths = new Set<string>();
+
 export function prepareDirectSandbox(opts: {
   /** Broker credentials live on the host: PID namespace degradation is forbidden. */
   bytedcliBroker?: boolean;
@@ -1262,6 +1294,9 @@ export function prepareDirectSandbox(opts: {
   dataDir: string;
   /** Compile-ready policy (canonical + existence-filtered by the worker). */
   policy: FsPolicy;
+  /** Exact read-only directory identity to reopen in the final shell and mount
+   * with `--ro-bind-fd` instead of resolving its source path again. */
+  pinnedReadOnlyDirectory?: SandboxPinnedReadonlyDirectory;
   /** Child chdir (the canonical project working dir). */
   chdir: string;
   /** Canonical $HOME to set for the child. */
@@ -1289,13 +1324,7 @@ export function prepareDirectSandbox(opts: {
   /** Exact localhost services re-exposed inside an isolated network namespace.
    *  Each declaration is route- and header-scoped at the trusted Unix guard. */
   localServiceBridges?: ProtectedLocalServiceLoopbackPlan[];
-  /** CANONICAL lark-cli data root (the parent of the frozen keystore dir, i.e.
-   *  `dirname(larkCliLinuxStore)`) the worker resolved + nearest-ancestor-canonicalized.
-   *  Pinned into the child as LARKSUITE_CLI_DATA_DIR so the in-sandbox lark-cli resolves
-   *  the SAME keystore the policy denied/carved-out — NOT the lexical env value, which on a
-   *  symlinked data root resolves to an unbound path inside the sandbox (ENOENT → auth
-   *  breaks) or a namespace the policy never anchored. Absent/empty →
-   *  unset in the child (default store, matching the policy's default resolution). */
+  /** 需要固定时传入密钥库的规范物理父目录（bwrap --setenv）；普通缺省环境或异名叶子降级时传 null（--unsetenv 清除继承值）。 */
   larkCliDataDir?: string | null;
   /** Keep the large bwrap option list out of tmux's command parser. */
   useBwrapArgsFile?: boolean;
@@ -1340,7 +1369,39 @@ export function prepareDirectSandbox(opts: {
   if (opts.networkPolicy) sandboxNetworkLaunch(opts.networkPolicy, '/bin/true', []);
 
   // Validate marker support before creating any session files or deny masks.
-  const launch = linuxIsolationLaunch(bwrap, []);
+  const usernsSealMode = opts.networkPolicy || bwrapSupportsDisableUserns(bwrap) ? 'native' : 'seccomp';
+  const blockUserns = usernsSealMode === 'seccomp';
+  if (blockUserns && !warnedUsernsFallbackPaths.has(bwrap)) {
+    warnedUsernsFallbackPaths.add(bwrap);
+    console.error(`[sandbox] ${JSON.stringify(bwrap)} lacks --disable-userns; seccomp blocks CLONE_NEWUSER`);
+  }
+  // --ro-bind-fd needs bwrap >= 0.10 (or the Debian 12 security backport). On
+  // older distro builds the fd-pinned launcher would make every traex/coco
+  // sandbox launch fail with "Unknown option". Degrade to the ordinary path
+  // bind for that one rule; the worker-side lstat/realpath/stat identity check
+  // still rejects symlink/non-directory replacements.
+  const pinRequested = !!opts.pinnedReadOnlyDirectory;
+  const roBindFdSupported = bwrapSupportsRoBindFd(bwrap);
+  const useFdPinned = pinRequested && roBindFdSupported;
+  if (pinRequested && !roBindFdSupported && !warnedRoBindFdFallbackPaths.has(bwrap)) {
+    warnedRoBindFdFallbackPaths.add(bwrap);
+    console.error(`[sandbox] ${JSON.stringify(bwrap)} lacks --ro-bind-fd (bwrap < 0.10 or un-backported); TRAE plugin cache falls back to an ordinary read-only bind without the fd-pinned TOCTOU closure`);
+  }
+  const pinnedLauncher = useFdPinned
+    ? resolveEntrySpawn('sandbox-mount-launcher', dirname(distCliJs()))
+    : undefined;
+  const launch = linuxIsolationLaunch(bwrap, [], {
+    blockUserns,
+    ...(pinnedLauncher ? { pinnedLauncher } : {}),
+    ...(useFdPinned ? {
+      pinnedDirectory: {
+        source: opts.pinnedReadOnlyDirectory!.path,
+        device: opts.pinnedReadOnlyDirectory!.device,
+        inode: opts.pinnedReadOnlyDirectory!.inode,
+        fd: 6 as const,
+      },
+    } : {}),
+  });
   // --seccomp and --add-seccomp-fd are mutually exclusive. Stack both trusted
   // filters using the repeatable form for this opt-in path.
   if (opts.networkPolicy) launch.args = launch.args.map(arg => arg === '--seccomp' ? '--add-seccomp-fd' : arg);
@@ -1408,7 +1469,24 @@ export function prepareDirectSandbox(opts: {
   for (const link of executableLinks([...(opts.extraExecEntries ?? []), ...(opts.trustedBotmuxCommandPaths ?? [])])) {
     if (!symlinks.some(existing => existing.path === link.path)) symlinks.push(link);
   }
-  const policy: FsPolicy = { ...opts.policy, rules: relocated.rules };
+  const directoryAliases = symlinks.filter(link => {
+    try { return statSync(link.path).isDirectory(); } catch { return false; }
+  });
+  // Lexical host-tool roots can be shallower than their canonical aliases.
+  // Bind only canonical destinations, then merge/sort again so a later parent
+  // bind cannot re-expose an earlier deny through the alternate spelling.
+  const resolvedRules = canonicalizeUserAllowRules(
+    relocated.rules,
+    (path) => { try { return realpathSync(path); } catch { return undefined; } },
+  );
+  const policy: FsPolicy = { ...opts.policy, rules: mergeFsRules(resolvedRules.map(rule => ({
+    ...rule, path: executableDirectoryPath(rule.path, directoryAliases),
+  }))) };
+  if (opts.pinnedReadOnlyDirectory && !policy.rules.some(rule =>
+    rule.path === opts.pinnedReadOnlyDirectory!.path && rule.access === 'readOnly')) {
+    rollbackSandboxSetup(sessionRoot, []);
+    throw new Error('[file-sandbox] pinned read-only directory lost its exact canonical policy rule');
+  }
   if (opts.bytedcliBroker) {
     policy.rules = policy.rules.filter(rule => {
       if (rule.access !== 'readOnly' || !opts.policy.protectedReadOnlyPaths?.includes(rule.path)) return true;
@@ -1437,11 +1515,15 @@ export function prepareDirectSandbox(opts: {
   }
 
   const compileOptions = {
+    disableUserns: usernsSealMode === 'native',
     symlinks,
     emptyDir,
     emptiesDir: empties,
     filePaths,
     chdir: opts.chdir,
+    ...(useFdPinned ? {
+      pinnedReadOnlyDirectory: { path: opts.pinnedReadOnlyDirectory!.path, fd: 6 },
+    } : {}),
     skipPidNamespace: coreOnlyPidNamespaceDegrade({
       credentialBearingHostChannel: opts.bytedcliBroker === true || !!opts.mcpGatewaySocketPath || !!opts.localServiceBridges?.length,
     }),
@@ -1528,7 +1610,7 @@ export function prepareDirectSandbox(opts: {
     args.push('--dir', dirname(target), '--symlink', source, target);
   }
   if (opts.networkPolicy) {
-    args.push('--cap-drop', 'ALL', '--disable-userns', '--add-seccomp-fd', '5');
+    args.push('--add-seccomp-fd', '5');
     const resolver = join(sessionRoot, 'resolv.conf');
     writeFileSync(resolver, (opts.networkPolicy.dnsServers ?? []).map(ip => `nameserver ${ip}`).join('\n') + '\n', { mode: 0o600 });
     // systemd-resolved links /etc/resolv.conf into /run, which the sandbox
@@ -1709,20 +1791,7 @@ export function prepareDirectSandbox(opts: {
   }
   args.push('--unsetenv', 'BOTS_CONFIG');
   args.push('--unsetenv', 'BOTMUX_HOST_RELAY_AUTHORIZED');
-  // LARKSUITE_CLI_DATA_DIR relocates the lark-cli keystore dir on Linux to
-  // `<value>/lark-cli`. Pin the child to the CANONICAL data root the worker resolved
-  // (opts.larkCliDataDir = dirname of the frozen keystore dir) so the in-sandbox lark-cli
-  // opens EXACTLY the keystore the policy denied/carved-out — same canonical namespace,
-  // not the lexical env value (which on a symlinked data root resolves to an unbound path
-  // inside the sandbox → ENOENT/auth-break, or a namespace the policy never anchored).
-  // Absent → unset so the child falls back to $HOME/.local/share,
-  // matching the policy's default resolution. Authoritative: applied last, and bwrap has
-  // no --clearenv so this overrides any inherited/rc-injected value.
-  if (opts.larkCliDataDir && opts.larkCliDataDir.startsWith('/')) {
-    args.push('--setenv', 'LARKSUITE_CLI_DATA_DIR', opts.larkCliDataDir);
-  } else {
-    args.push('--unsetenv', 'LARKSUITE_CLI_DATA_DIR');
-  }
+  args.push(...bwrapLarkCliDataDirArgs(opts.larkCliDataDir));
   for (const [k, v] of Object.entries(env)) args.push('--setenv', k, v);
   // Canonicalize the CLI binary before execvp: on a symlinked-$HOME host
   // (e.g. /home/u → /data00/home/u shared-drive mount) the worker hands us the
@@ -1738,7 +1807,18 @@ export function prepareDirectSandbox(opts: {
   let compactLaunch: ReturnType<typeof linuxIsolationLaunchViaArgsFile> | null = null;
   try {
     compactLaunch = opts.useBwrapArgsFile && !opts.networkPolicy
-      ? linuxIsolationLaunchViaArgsFile(bwrap, args, command, sessionRoot)
+      ? linuxIsolationLaunchViaArgsFile(bwrap, args, command, sessionRoot, {
+          blockUserns,
+          ...(pinnedLauncher ? { pinnedLauncher } : {}),
+          ...(useFdPinned ? {
+            pinnedDirectory: {
+              source: opts.pinnedReadOnlyDirectory!.path,
+              device: opts.pinnedReadOnlyDirectory!.device,
+              inode: opts.pinnedReadOnlyDirectory!.inode,
+              fd: 6 as const,
+            },
+          } : {}),
+        })
       : null;
   } catch (error) {
     rollbackSandboxSetup(sessionRoot, createdMasks);
@@ -2369,6 +2449,14 @@ export function startOutboxWatcher(
   baseEnv: NodeJS.ProcessEnv,
   sessionId: string,
   opts: {
+    /** Optional per-session host-tool HTTP handler on an outbox Unix socket.
+     * The watcher owns its lifetime across restore/transfer; authentication,
+     * argv validation and durable receipts remain in the supplied handler. */
+    hostToolServer?: {
+      socketPath: string;
+      handle: (req: IncomingMessage, res: ServerResponse) => void;
+      onClose?: () => void;
+    };
     /** Host-side authorization for a relay's claimed origin capability. When
      *  absent the relay still runs, but carries NO durable origin — a missing
      *  hook must never let the sandbox promote its own origin fields. */
@@ -2422,6 +2510,26 @@ export function startOutboxWatcher(
     try { const st = lstatSync(outbox); return st.isDirectory() && !st.isSymbolicLink() && st.dev === outboxIdentity.dev && st.ino === outboxIdentity.ino; }
     catch { return false; }
   };
+
+  const hostToolServer = opts.hostToolServer ? createHttpServer((req, res) => {
+    try { opts.hostToolServer!.handle(req, res); }
+    catch {
+      if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json' });
+      res.end('{"error":"riff_host_unavailable"}');
+    }
+  }) : undefined;
+  let hostToolSocketIdentity: { dev: number; ino: number } | undefined;
+  if (hostToolServer && opts.hostToolServer) {
+    const { socketPath } = opts.hostToolServer;
+    try { if (outboxIntact()) rmSync(socketPath, { force: true }); } catch { /* listen fails closed below */ }
+    hostToolServer.on('error', () => { /* the client keeps its explicit transport-unknown failure */ });
+    hostToolServer.on('listening', () => {
+      try { const stat = lstatSync(socketPath); hostToolSocketIdentity = { dev: stat.dev, ino: stat.ino }; }
+      catch { /* no owned endpoint to clean up */ }
+    });
+    hostToolServer.listen(socketPath);
+    hostToolServer.unref();
+  }
 
   const finish = (id: string, reqPath: string, name: string, staged: string[], code: number, stdout: string, stderr: string, extra?: Record<string, unknown>) => {
     // 先消费请求、再发布响应：任何人看到 res.json 时，req.json 都已不在。
@@ -2653,7 +2761,19 @@ export function startOutboxWatcher(
 
   const timer = setInterval(tick, 200);
   timer.unref?.();
-  return () => clearInterval(timer);
+  return () => {
+    clearInterval(timer);
+    if (hostToolServer && opts.hostToolServer) {
+      hostToolServer.close();
+      try {
+        const current = lstatSync(opts.hostToolServer.socketPath);
+        if (hostToolSocketIdentity && current.dev === hostToolSocketIdentity.dev && current.ino === hostToolSocketIdentity.ino) {
+          rmSync(opts.hostToolServer.socketPath, { force: true });
+        }
+      } catch { /* already absent */ }
+      opts.hostToolServer.onClose?.();
+    }
+  };
 }
 
 // Single definition, re-exported for the callers that historically imported it

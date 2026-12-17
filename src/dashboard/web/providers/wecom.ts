@@ -28,7 +28,7 @@ const WECOM_PROFILE_SECTIONS = [
   'agent', 'working-dir', 'role', 'session-mode', 'command-trigger',
   'session-cap', 'codex-archive', 'prompt-cache', 'startup-commands',
   'sandbox', 'sandbox-paths', 'codex-auth', 'blocked-users', 'backend',
-  'prompt-injection', 'runtime-env', 'codex-app-display',
+  'prompt-injection', 'reply-delivery', 'runtime-env', 'codex-app-display',
   'codex-runtime', 'network-policy', 'herdr', 'card-behavior', 'feedback',
   'brand', 'slash-commands', 'local-address', 'sender-tag',
   'long-task-reminder', 'owner-reminder',
@@ -40,7 +40,7 @@ const WECOM_PROFILE_SECTIONS = [
 const WECOM_CARD_FIELDS: readonly CardBehaviorField[] = [
   'goalStatusCard', 'disableStreamingCard', 'replyCardMode', 'showReplyTiming', 'usageDisplay',
   'replyFooterEnabled', 'replyFooterBrand', 'replyFooterModel', 'replyFooterUsage',
-  'replyFooterRecipients', 'replyCardActions', 'cotEnabled', 'replyCardShowTools',
+  'replyFooterRecipients', 'replyCardActions', 'cotEnabled', 'cotShowThinking', 'replyCardShowTools',
 ];
 
 /** 逐个列出而不是「全部」：飞书以后新增的按钮不会自动出现在企业微信页上。企业微信卡片没有代答按钮。 */

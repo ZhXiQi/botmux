@@ -241,6 +241,7 @@ import {
   __testOnly_onQueuedActivationSubmitted as onQueuedActivationSubmitted,
   __testOnly_prewarmDocCommentSession as prewarmDocCommentSession,
   __testOnly_releaseQueuedActivationReservation as releaseQueuedActivationReservation,
+  __testOnly_resolveRootlessTopicReply as resolveRootlessTopicReply,
   __testOnly_resetDocCommentClaims as resetDocCommentClaims,
   __testOnly_retryPendingDocCommentDeliveries as retryPendingDocCommentDeliveries,
 } from '../src/daemon.js';
@@ -776,6 +777,233 @@ function resetRouteTestState(): void {
   bot.resolvedAllowedUsers = [OWNER];
 }
 
+describe('issue #4963 — rootless native topic session and ask recovery', () => {
+  const ROOT = 'om_issue_4963_daemon_root';
+  const THREAD = 'omt_issue_4963_daemon';
+  const CARD = 'om_issue_4963_daemon_card';
+  const questions = [{ prompt: 'Continue?', multiSelect: false, options: [{ key: 'yes', label: 'Yes' }, { key: 'no', label: 'No' }] }];
+
+  beforeEach(() => {
+    resetRouteTestState();
+    resetAsks();
+    setActiveSessionsRegistry(activeSessions);
+    setCanTalkChecker((_app, _chat, by) => by === OWNER);
+  });
+  afterEach(() => {
+    resetAsks();
+    activeSessions.clear();
+    setActiveSessionsRegistry(undefined);
+  });
+
+  it('matches only the same app/chat native thread and fails closed on ambiguous owners', () => {
+    const ds = seedThreadSession(ROOT, 'rootless owner');
+    ds.session.larkThreadId = THREAD;
+    expect(resolveRootlessTopicReply({ threadId: THREAD }, CHAT, APP)).toEqual({
+      scope: 'thread', anchor: ROOT, messageRootId: ROOT,
+    });
+    expect(resolveRootlessTopicReply({ threadId: THREAD }, 'oc_other_chat', APP)).toBeNull();
+    expect(resolveRootlessTopicReply({ threadId: THREAD }, CHAT, 'cli_other_app')).toBeNull();
+    expect(resolveRootlessTopicReply({ threadId: 'omt_unmatched' }, CHAT, APP)).toBeNull();
+
+    const other = seedThreadSession('om_issue_4963_second_owner', 'ambiguous owner');
+    other.session.larkThreadId = THREAD;
+    expect(resolveRootlessTopicReply({ threadId: THREAD }, CHAT, APP)).toBeNull();
+  });
+
+  it('prefers the single principal-lane runtime anchor over the un-anchored source wrapper', () => {
+    const ds = seedThreadSession(ROOT, 'lane owner');
+    ds.session.larkThreadId = THREAD;
+    const lane = { ...ds, runtimeRoutingAnchor: 'om_issue_4963_lane_a' } as DaemonSession;
+    activeSessions.set(sessionKey('om_issue_4963_lane_a', APP), lane);
+
+    expect(resolveRootlessTopicReply({ threadId: THREAD }, CHAT, APP)).toEqual({
+      scope: 'thread', anchor: ROOT, messageRootId: ROOT,
+      runtimeRoutingAnchor: 'om_issue_4963_lane_a',
+    });
+  });
+
+  it('fails closed when one session exposes two distinct principal-lane runtime anchors', () => {
+    const ds = seedThreadSession(ROOT, 'multi-lane owner');
+    ds.session.larkThreadId = THREAD;
+    activeSessions.set(
+      sessionKey('om_issue_4963_lane_a', APP),
+      { ...ds, runtimeRoutingAnchor: 'om_issue_4963_lane_a' } as DaemonSession,
+    );
+    activeSessions.set(
+      sessionKey('om_issue_4963_lane_b', APP),
+      { ...ds, runtimeRoutingAnchor: 'om_issue_4963_lane_b' } as DaemonSession,
+    );
+
+    expect(resolveRootlessTopicReply({ threadId: THREAD }, CHAT, APP)).toBeNull();
+  });
+
+  it('card recovery applies the same single-lane preference and multi-anchor fail-closed rule', async () => {
+    const ds = seedLiveChatSession();
+    let delivered = false;
+    setCardDispatcher({ async send() { delivered = true; return { messageId: CARD }; } });
+    void registerAsk({
+      sessionId: ds.session.sessionId, larkAppId: APP, chatId: CHAT,
+      rootMessageId: null, cardRootMessageId: ROOT, originKind: 'explicit', requestId: 'rootless-card-lane',
+      questions, timeoutMs: 60_000,
+    });
+    await vi.waitFor(() => expect(delivered).toBe(true));
+    // Source wrapper is inserted first under the visible chat key; the lane
+    // wrapper is a second registry row for the SAME sessionId.
+    const laneA = { ...ds, runtimeRoutingAnchor: 'om_issue_4963_card_lane_a' } as DaemonSession;
+    activeSessions.set(sessionKey('om_issue_4963_card_lane_a', APP), laneA);
+
+    expect(resolveRootlessTopicReply({ threadId: THREAD, parentMessageId: CARD }, CHAT, APP)).toEqual({
+      scope: 'chat', anchor: CHAT, messageRootId: ROOT,
+      runtimeRoutingAnchor: 'om_issue_4963_card_lane_a',
+    });
+
+    activeSessions.set(
+      sessionKey('om_issue_4963_card_lane_b', APP),
+      { ...ds, runtimeRoutingAnchor: 'om_issue_4963_card_lane_b' } as DaemonSession,
+    );
+    expect(resolveRootlessTopicReply({ threadId: THREAD, parentMessageId: CARD }, CHAT, APP)).toBeNull();
+  });
+
+  it('uses an exact quoted pending card to recover its chat session, with strict app/chat isolation', async () => {
+    const ds = seedLiveChatSession();
+    let delivered = false;
+    setCardDispatcher({ async send() { delivered = true; return { messageId: CARD }; } });
+    void registerAsk({
+      sessionId: ds.session.sessionId, larkAppId: APP, chatId: CHAT,
+      rootMessageId: null, cardRootMessageId: ROOT, originKind: 'explicit', requestId: 'rootless-chat-card',
+      questions, timeoutMs: 60_000,
+    });
+    await vi.waitFor(() => expect(delivered).toBe(true));
+
+    expect(resolveRootlessTopicReply({ threadId: THREAD, parentMessageId: CARD }, CHAT, APP)).toEqual({
+      scope: 'chat', anchor: CHAT, messageRootId: ROOT,
+    });
+    expect(resolveRootlessTopicReply({ threadId: THREAD, parentMessageId: CARD }, 'oc_other_chat', APP)).toBeNull();
+    expect(resolveRootlessTopicReply({ threadId: THREAD, parentMessageId: CARD }, CHAT, 'cli_other_app')).toBeNull();
+    expect(resolveRootlessTopicReply({ threadId: THREAD }, CHAT, APP)).toBeNull();
+  });
+
+  it('keeps a real native-thread owner ahead of an exact card quote from a chat session', async () => {
+    const thread = seedThreadSession(ROOT, 'real thread wins');
+    thread.session.larkThreadId = THREAD;
+    const chat = seedLiveChatSession();
+    let delivered = false;
+    setCardDispatcher({ async send() { delivered = true; return { messageId: CARD }; } });
+    void registerAsk({
+      sessionId: chat.session.sessionId, larkAppId: APP, chatId: CHAT,
+      rootMessageId: null, cardRootMessageId: 'om_other_ask_root', originKind: 'explicit',
+      requestId: 'rootless-priority-card', questions, timeoutMs: 60_000,
+    });
+    await vi.waitFor(() => expect(delivered).toBe(true));
+
+    expect(resolveRootlessTopicReply({ threadId: THREAD, parentMessageId: CARD }, CHAT, APP)).toEqual({
+      scope: 'thread', anchor: ROOT, messageRootId: ROOT,
+    });
+  });
+
+  it.each(['thread', 'chat'] as const)('%s: the recovered root settles the original ask instead of creating a new session', async scope => {
+    const ds = scope === 'thread' ? seedThreadSession(ROOT, 'thin thread ask') : seedLiveChatSession();
+    if (scope === 'thread') ds.session.larkThreadId = THREAD;
+    let delivered = false;
+    setCardDispatcher({ async send() { delivered = true; return { messageId: CARD }; } });
+    const waiting = registerAsk({
+      sessionId: ds.session.sessionId, larkAppId: APP, chatId: CHAT,
+      rootMessageId: scope === 'thread' ? ROOT : null,
+      ...(scope === 'chat' ? { cardRootMessageId: ROOT } : {}),
+      originKind: 'explicit', requestId: `rootless-answer-${scope}`,
+      answererOpenId: OWNER, questions, timeoutMs: 60_000,
+    });
+    await vi.waitFor(() => expect(delivered).toBe(true));
+    const messageId = `om_issue_4963_answer_${scope}`;
+    const data = makeEventData(messageId, 'answer from thin event');
+    data.message.thread_id = THREAD;
+    data.message.parent_id = CARD;
+    const ctx = {
+      ...makeCtx(scope === 'thread' ? ROOT : CHAT, messageId),
+      scope, recoveredThreadRootId: ROOT,
+      ...(scope === 'chat' ? { replyRootId: ROOT } : {}),
+    };
+    await handleThreadReply(data, ctx);
+
+    await expect(waiting).resolves.toMatchObject({ kind: 'answered', comment: 'answer from thin event', by: OWNER });
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(activeSessions.has(sessionKey(messageId, APP))).toBe(false);
+  });
+
+  it('a substitute handoff context without recovered root does not settle the original ask', async () => {
+    const ds = seedLiveChatSession();
+    let delivered = false;
+    setCardDispatcher({ async send() { delivered = true; return { messageId: CARD }; } });
+    const waiting = registerAsk({
+      sessionId: ds.session.sessionId, larkAppId: APP, chatId: CHAT,
+      rootMessageId: null, cardRootMessageId: ROOT, originKind: 'explicit', requestId: 'rootless-substitute',
+      answererOpenId: OWNER, questions, timeoutMs: 60_000,
+    });
+    await vi.waitFor(() => expect(delivered).toBe(true));
+    const messageId = 'om_issue_4963_substitute_answer';
+    const data = makeEventData(messageId, '@Sub yes');
+    data.message.thread_id = THREAD;
+    data.message.parent_id = CARD;
+    // Exactly the context the fixed dispatcher emits for a substitute trigger:
+    // substituteTrigger present, no recoveredThreadRootId, replyRootId=messageId.
+    const ctx = {
+      ...makeCtx(CHAT, messageId), scope: 'chat', anchor: CHAT,
+      replyRootId: messageId,
+      substituteTrigger: { target: { openId: 'ou_sub' }, observedMention: { openId: 'ou_sub' } },
+    };
+    let settled = false;
+    waiting.then(() => { settled = true; });
+    await handleThreadReply(data, ctx);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+  });
+
+  it('Case 1: a folded chat reply with root_id still settles the aliased topic ask', async () => {
+    const ds = seedLiveChatSession();
+    let delivered = false;
+    setCardDispatcher({ async send() { delivered = true; return { messageId: CARD }; } });
+    const waiting = registerAsk({
+      sessionId: ds.session.sessionId, larkAppId: APP, chatId: CHAT,
+      rootMessageId: null, cardRootMessageId: ROOT, originKind: 'explicit', requestId: 'solo-folded-answer',
+      answererOpenId: OWNER, questions, timeoutMs: 60_000,
+    });
+    await vi.waitFor(() => expect(delivered).toBe(true));
+    const messageId = 'om_issue_4963_folded_answer';
+    const data = makeEventData(messageId, 'folded alias answer', ROOT);
+    data.message.thread_id = THREAD;
+    data.message.parent_id = CARD;
+    await handleThreadReply(data, {
+      ...makeCtx(CHAT, messageId), scope: 'chat', anchor: CHAT, replyRootId: ROOT,
+    });
+
+    await expect(waiting).resolves.toMatchObject({ kind: 'answered', comment: 'folded alias answer', by: OWNER });
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('a recovered ordinary turn reports the original topic root instead of a new-topic message location', async () => {
+    const send = vi.fn();
+    const ds = seedLiveChatSession(send);
+    ds.session.cliId = 'codex-app';
+    ds.session.cliSessionId = 'native-rootless-location';
+    ds.workingDir = '/tmp';
+    const messageId = 'om_issue_4963_location';
+    const data = makeEventData(messageId, 'ordinary recovered follow-up');
+    data.message.thread_id = THREAD;
+    await handleThreadReply(data, {
+      ...makeCtx(CHAT, messageId), scope: 'chat', anchor: CHAT,
+      replyRootId: ROOT, recoveredThreadRootId: ROOT,
+    });
+
+    const turn = send.mock.calls.map(([message]) => message).find(message => message.type === 'message');
+    expect(turn?.content).toContain(`<message_location message_id="${messageId}" placement="thread" root_message_id="${ROOT}" />`);
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+});
+
 describe('shared topic opening recovery routing', () => {
   beforeEach(resetRouteTestState);
 
@@ -1303,13 +1531,16 @@ describe('/rename production routing — must not pre-create a session (review P
       const send = vi.fn();
       ds.worker = mode === 'no-worker' ? null : { killed: mode === 'killed', send } as any;
       ds.pendingRepo = mode === 'pending-repo';
-      const data = makeEventData('om_queue_refusal', mode === 'empty' ? '/queue' : '/queue later', root);
+      // Native birth IDs are immutable per sender. Each parameter is a
+      // separate event; reusing the ID across cases fabricated a sender flip.
+      const messageId = `om_queue_refusal_${mode}`;
+      const data = makeEventData(messageId, mode === 'empty' ? '/queue' : '/queue later', root);
       if (mode === 'post') {
         data.message.message_type = 'post';
         data.message.content = JSON.stringify({ zh_cn: { title: '', content: [[{ tag: 'text', text: '/queue later' }, { tag: 'img', image_key: 'img_fake' }]] } });
       }
       if (mode === 'sender-denied') data.sender.sender_id.open_id = 'ou_unknown';
-      await handleThreadReply(data, makeCtx(root, 'om_queue_refusal'));
+      await handleThreadReply(data, makeCtx(root, messageId));
       expect(send.mock.calls.filter(([m]) => m.type === 'message')).toHaveLength(0);
       expect(ds.session.codexAppDispatchLedger ?? []).toHaveLength(0);
       expect(repliedText()).not.toContain('已接纳');
@@ -1403,6 +1634,30 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(mocks.createSession).not.toHaveBeenCalled();
     expect(activeSessions.size).toBe(0);
     expect(repliedText()).toContain('没有活跃的会话');
+  });
+
+  it.each(['new-topic', 'thread'] as const)('opens %s with the named template and keeps slash-like task text literal', async entry => {
+    const bot = registerBot({
+      larkAppId: APP, larkAppSecret: 's', cliId: 'codex', allowedUsers: [OWNER],
+      agentAliases: [{ alias: 'review', agentId: 'ag_review' }],
+      feishuMentionAgent: { kind: 'template', agentId: 'ag_deleted' },
+    });
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = [OWNER];
+    mkdirSync(mocks.dataDir, { recursive: true });
+    writeFileSync(join(mocks.dataDir, 'agents.json'), JSON.stringify({ version: 1, agents: [
+      { id: 'ag_review', name: 'Review', exec: { cliId: 'antigravity', model: 'gemini-pro' } },
+    ] }));
+    const root = entry === 'thread' ? 'om_empty_review' : undefined;
+    const id = 'om_review';
+    const data = makeMentionOnlyEventData(id, root);
+    data.message.content = JSON.stringify({ text: '@_user_1 /agent_review /clear\nsecond line' });
+    if (root) await handleThreadReply(data, makeCtx(root, id));
+    else await handleNewTopic(data, makeCtx(id, id));
+    expect(mocks.createSession).toHaveBeenCalledTimes(1);
+    expect(mocks.createSession.mock.calls[0]![5]).toMatchObject({ cliLaunchSnapshot: {
+      cliId: 'antigravity', model: 'gemini-pro', entryAlias: 'review', entryAgent: { kind: 'template', agentId: 'ag_review' },
+    } });
   });
 
   it.each(['new-topic', 'thread'] as const)('keeps host commands usable at %s when a weighted template has been removed', async entry => {
@@ -3646,11 +3901,19 @@ describe('/rename production routing — must not pre-create a session (review P
     );
 
     expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
-    expect(mocks.forkWorker).toHaveBeenCalledWith(ds, exactOpening, {
-      resume: false,
-      turnId: 'om_prior_trigger',
-      dispatchAttempt: 4,
-    });
+    // The retained replay keeps its exact resume descriptor (3rd arg). The
+    // idle-compact admission fix adds a fourth options argument carrying the
+    // onAdmission observation channel (and the observational-settlement flag).
+    expect(mocks.forkWorker).toHaveBeenCalledWith(
+      ds,
+      exactOpening,
+      {
+        resume: false,
+        turnId: 'om_prior_trigger',
+        dispatchAttempt: 4,
+      },
+      expect.objectContaining({ onAdmission: expect.any(Function) }),
+    );
     expect(mocks.forkWorker.mock.calls[0]![1]).toBe(exactOpening);
     expect(JSON.stringify(mocks.forkWorker.mock.calls[0]![1]))
       .not.toContain('STALE_REBUILD_SOURCE_MUST_NOT_BE_USED');

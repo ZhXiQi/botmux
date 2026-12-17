@@ -5,11 +5,78 @@
  * 2. 监听 before_agent_start 事件，在 Pi 原生完成资源加载与项目信任决策后，追加 Botmux 系统提示词；
  * 3. 监听 input 事件：Pi 忙时收到的输入要等当前工作结束才写进会话，先写一条已接收 marker。
  */
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 
 export const PI_TURN_BOUNDARY_CUSTOM_TYPE = 'botmux-turn-settled';
 export const PI_TURN_BOUNDARY_STOP_REASON_ERROR = 'error';
 export const PI_INPUT_QUEUED_CUSTOM_TYPE = 'botmux-input-queued';
+export const PI_SUBMIT_READY_NONCE_ENV = 'BOTMUX_PI_SUBMIT_READY_NONCE';
+export const PI_SUBMIT_READY_KIND = 'botmux-submit-ready';
+export const PI_SESSION_STATE_FILE_ENV = 'BOTMUX_PI_SESSION_STATE_FILE';
+
+let submitReadyEmitted = false;
+let sessionStateSeq = 0;
+
+/** Record Pi's active session id/file whenever `session_start` fires
+ *  (startup, /new, /resume, /fork, /clone, /import, /reload) so Botmux can
+ *  follow in-process session rotations without guessing from directory mtimes.
+ *  Only active when Botmux passes BOTMUX_PI_SESSION_STATE_FILE (never set for
+ *  standalone `pi` or `oh-my-pi`). */
+function writeSessionState(event, ctx) {
+  const stateFile = process.env[PI_SESSION_STATE_FILE_ENV];
+  if (!stateFile) return;
+  try {
+    const manager = ctx?.sessionManager;
+    const sessionFile = typeof manager?.getSessionFile === 'function' ? manager.getSessionFile() : undefined;
+    let sessionId = typeof manager?.getSessionId === 'function' ? manager.getSessionId() : undefined;
+    if ((!sessionId || typeof sessionId !== 'string') && typeof sessionFile === 'string') {
+      const match = /_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(sessionFile);
+      if (match) sessionId = match[1];
+    }
+    if (!sessionId || typeof sessionId !== 'string') return;
+    const reason = typeof event?.reason === 'string' && event.reason ? event.reason : undefined;
+    // This offset is taken BEFORE our declaration marker and before any later
+    // user turn. It is the exact boundary between resumed history and records
+    // produced by the session that just started, even when the worker attaches late.
+    let sessionFileOffset;
+    if (sessionFile) {
+      try { sessionFileOffset = statSync(sessionFile).size; } catch { /* lazy new session */ }
+    }
+    const payload = JSON.stringify({
+      sessionId,
+      ...(typeof sessionFile === 'string' && sessionFile ? { sessionFile } : {}),
+      ...(sessionFileOffset !== undefined ? { sessionFileOffset } : {}),
+      ...(reason ? { reason } : {}),
+      updatedAtMs: Date.now(),
+    });
+    const tmp = `${stateFile}.${process.pid}.${++sessionStateSeq}.tmp`;
+    writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
+    try {
+      renameSync(tmp, stateFile);
+    } catch {
+      try { unlinkSync(tmp); } catch { /* ignore */ }
+      writeFileSync(stateFile, payload, { encoding: 'utf8', mode: 0o600 });
+    }
+  } catch { /* never break Pi session lifecycle */ }
+}
+
+/** Pi paints its editor and runs handleStartupSubmit() before this native
+ *  session_start proof; a prompt typed then is restored into the editor and
+ *  later sent with the NEXT message. Emit a transient OSC 7501 marker that the
+ *  worker consumes before IdleDetector. It is NOT a turn-idle report: we send
+ *  no user message and do not touch the turn lifecycle. Only a fresh
+ *  Botmux-spawned Pi carries the nonce (oh-my-pi shares this extension but the
+ *  worker scrubs the env); emit at most once per process. */
+function emitSubmitReady() {
+  if (submitReadyEmitted) return;
+  const nonce = process.env[PI_SUBMIT_READY_NONCE_ENV];
+  if (!nonce || !/^[A-Za-z0-9_.+-]{1,32}$/.test(nonce)) return;
+  submitReadyEmitted = true;
+  delete process.env[PI_SUBMIT_READY_NONCE_ENV];
+  try {
+    process.stdout.write(`\x1b]7501;state=idle:kind=${PI_SUBMIT_READY_KIND}:id=${nonce}\x07`);
+  } catch { /* a closed stdout must not break native startup */ }
+}
 
 export function lastAssistantStopReason(event) {
   const messages = event?.messages;
@@ -24,6 +91,8 @@ export function lastAssistantStopReason(event) {
 
 export default function registerBotmuxTurnBoundaryExtension(pi) {
   pi.on('session_start', (event, ctx) => {
+    emitSubmitReady();
+    writeSessionState(event, ctx);
     const fallbackThinking = process.env.BOTMUX_PI_RESUME_FALLBACK_THINKING;
     delete process.env.BOTMUX_PI_RESUME_FALLBACK_THINKING;
     if (fallbackThinking && (event?.reason === undefined || event.reason === 'startup')) {

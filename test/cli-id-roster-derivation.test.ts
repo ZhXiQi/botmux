@@ -85,6 +85,10 @@ describe('native skill discovery reaches every CLI that ships skills', () => {
       atomcode: 'global',
       // CodeBuddy Code discovers user skills under ~/.codebuddy/skills (2.188.0).
       codebuddy: 'global',
+      // Qoder CLI discovers user skills under ~/.qoder/skills.
+      qodercli: 'global',
+      // OnlyLoops is driven via generic ACP v1 without a native global skills dir.
+      onlyloops: 'none',
     };
     // Two-way key equality. `Record<CliId, …>` looks like tsc enforces
     // exhaustiveness, but this file lives in test/ and tsconfig only includes

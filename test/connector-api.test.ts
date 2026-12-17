@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:http';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,7 +11,6 @@ let dataDir = '';
 let prevDataDir: string | undefined;
 
 async function startConnectorApi(): Promise<void> {
-  vi.resetModules();
   const { handleConnectorApi } = await import('../src/dashboard/connector-api.js');
   server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
@@ -231,6 +230,35 @@ describe('connector-api write routes', () => {
     expect((await json(await save(url, 'PUT', { target: { agent: null } }))).connector.target.agent).toBeUndefined();
   });
 
+  it('stores, preserves and clears the working directory root of a turn connector', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'connector-wd-root-'));
+    const save = (url: string, method: string, body: unknown) => fetch(url, {
+      method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const fixedTarget = { kind: 'turn', mode: 'fixed', botId: 'app1', chatId: 'oc_patrol' };
+    const created = await json(await save(`${baseUrl}/api/connectors`, 'POST', { name: 'Patrol', target: fixedTarget }));
+    expect(created.connector.target.workingDirRoot).toBeUndefined();
+    const url = `${baseUrl}/api/connectors/${created.connector.id}`;
+    expect((await json(await save(url, 'PUT', { target: { workingDirRoot: root } }))).connector.target)
+      .toEqual({ ...fixedTarget, workingDirRoot: root });
+    expect((await json(await save(url, 'PUT', { name: 'Patrol dispatch' }))).connector.target.workingDirRoot).toBe(root);
+    expect((await json(await save(url, 'PUT', { target: fixedTarget }))).connector.target.workingDirRoot).toBe(root);
+    // `src` exists relative to the test cwd, so this case specifically proves
+    // the absolute-path contract rather than rejection by realpath failure.
+    for (const invalid of ['relative/dir', 'src', join(root, 'missing'), 7]) {
+      const res = await save(url, 'PUT', { target: { workingDirRoot: invalid } });
+      expect(res.status).toBe(400);
+      expect((await json(res)).error).toBe('working_dir_root_invalid');
+    }
+    expect((await json(await fetch(url))).connector.target.workingDirRoot).toBe(root);
+    expect((await json(await save(url, 'PUT', { target: { workingDirRoot: null } }))).connector.target.workingDirRoot).toBeUndefined();
+
+    const legacy = await seedLegacyWorkflowConnector();
+    const workflowRoot = await save(`${baseUrl}/api/connectors/${legacy.id}`, 'PUT', { target: { workingDirRoot: root } });
+    expect(workflowRoot.status).toBe(400);
+    expect((await json(workflowRoot)).error).toBe('working_dir_root_requires_turn_target');
+  });
+
   it('does not allow an existing turn connector to become a workflow connector', async () => {
     const created = await json(await fetch(`${baseUrl}/api/connectors`, {
       method: 'POST',
@@ -401,6 +429,68 @@ describe('connector-api write routes', () => {
       body: JSON.stringify({ promptEnvelope: { sourceName: 'alerts', instruction: '' } }),
     }));
     expect(cleared.connector.promptEnvelope.instruction).toBeUndefined();
+  });
+
+  describe('processing instruction length', () => {
+    const atLimit = `${'a'.repeat(7997)}end`;
+    const create = (instruction: string, secret?: string) => fetch(`${baseUrl}/api/connectors`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Alert handler',
+        target: { mode: 'fixed', kind: 'turn', botId: 'app1', chatId: 'oc_1' },
+        promptEnvelope: { instruction },
+        secret,
+      }),
+    });
+    const update = (id: string, instruction: string, rotateSecret = false) => fetch(`${baseUrl}/api/connectors/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ promptEnvelope: { instruction }, rotateSecret }),
+    });
+
+    it('rejects an overlong instruction on POST without creating a connector or secret', async () => {
+      const before = readdirSync(dataDir);
+      const res = await create(` ${atLimit}! `);
+
+      expect(res.status).toBe(400);
+      expect(await json(res)).toMatchObject({ ok: false, error: 'instruction_too_long' });
+      expect(readdirSync(dataDir)).toEqual(before);
+      expect((await json(await fetch(`${baseUrl}/api/connectors`))).connectors).toEqual([]);
+      expect((await json(await fetch(`${baseUrl}/api/webhook-secrets`))).secrets).toEqual([]);
+    });
+
+    it('rejects an overlong instruction on PUT without changing the stored instruction or rotating the secret', async () => {
+      const { getWebhookSecret } = await import('../src/services/webhook-key.js');
+      const original = 'Summarize the alert';
+      const created = await create(original, 'test-original-secret');
+      expect(created.status).toBe(201);
+      const { connector } = await json(created);
+      const ref = connector.verify.secretRef;
+      expect(connector.promptEnvelope.instruction).toBe(original);
+      expect(getWebhookSecret(ref) === 'test-original-secret').toBe(true);
+
+      const res = await update(connector.id, `${atLimit}!`, true);
+
+      expect(res.status).toBe(400);
+      expect(await json(res)).toMatchObject({ ok: false, error: 'instruction_too_long' });
+      const stored = await json(await fetch(`${baseUrl}/api/connectors/${encodeURIComponent(connector.id)}`));
+      expect(stored.connector.promptEnvelope.instruction).toBe(original);
+      expect(getWebhookSecret(ref) === 'test-original-secret').toBe(true);
+    });
+
+    it('stores exactly 8000 characters after trimming on POST and PUT', async () => {
+      const created = await create(` ${atLimit} `);
+      expect(created.status).toBe(201);
+      const { connector } = await json(created);
+      const url = `${baseUrl}/api/connectors/${encodeURIComponent(connector.id)}`;
+      expect((await json(await fetch(url))).connector.promptEnvelope.instruction).toBe(atLimit);
+
+      const newInstruction = `${atLimit.slice(0, -3)}new`;
+      const updated = await update(connector.id, ` ${newInstruction} `);
+      expect(updated.status).toBe(200);
+      expect((await json(await fetch(url))).connector.promptEnvelope.instruction).toBe(newInstruction);
+    });
   });
 
   it('supports default, custom, and disabled topic messages as a product setting', async () => {

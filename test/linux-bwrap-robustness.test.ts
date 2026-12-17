@@ -10,7 +10,7 @@
  * never start a real sandbox on a shared host directly.
  */
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -26,6 +26,10 @@ import {
 import { accessForPath, compileToBwrap, relocateSymlinkedBaselineRules, type FsRule } from '../src/adapters/cli/fs-policy.js';
 import {
   __testOnly_resetBwrapWarnings,
+  __testOnly_resetBwrapCapabilityCache,
+  bwrapSupportsDisableUserns,
+  bwrapUsernsSeal,
+  bwrapSupportsRoBindFd,
   bwrapExecutable,
   bwrapNamespaceDocUrl,
   classifyBwrapNamespaceFailure,
@@ -47,6 +51,128 @@ function fakeExecutable(path: string): string {
   chmodSync(path, 0o755);
   return path;
 }
+
+describe('bwrap --disable-userns 能力探测', () => {
+  const ok = { status: 0, signal: null };
+  afterEach(__testOnly_resetBwrapCapabilityCache);
+
+  it('按完整选项识别帮助文本，替换同路径文件后重新探测', () => {
+    const root = tmp('bwrap-cap-');
+    try {
+      const path = fakeExecutable(join(root, 'bwrap'));
+      const legacyHelp = 'usage: bwrap [OPTIONS...]\n  --cap-drop CAP\n';
+      const readHelp = vi.fn()
+        .mockReturnValueOnce({ ...ok, stdout: '--disable-userns-extra' })
+        .mockReturnValueOnce({ ...ok, stderr: '--other\n  --disable-userns  description' })
+        .mockReturnValueOnce({ ...ok, stdout: legacyHelp });
+      expect(bwrapSupportsDisableUserns(path, { readHelp })).toBe(false);
+      expect(bwrapSupportsDisableUserns(path, { readHelp })).toBe(false);
+      renameSync(fakeExecutable(join(root, 'upgrade')), path);
+      expect(bwrapSupportsDisableUserns(path, { readHelp })).toBe(true);
+      expect(bwrapSupportsDisableUserns(path, { readHelp })).toBe(true);
+      utimesSync(path, 1, 1);
+      expect(bwrapSupportsDisableUserns(path, { readHelp })).toBe(false);
+      expect(readHelp).toHaveBeenCalledTimes(3);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    { status: 1, signal: null }, { ...ok, error: new Error('ENOENT') },
+    { status: null, signal: 'SIGTERM' }, { status: null, signal: null, error: new Error('ETIMEDOUT') },
+    { ...ok, stdout: '' }, { ...ok, stdout: ' \n\t ', stderr: '' },
+  ])('探测失败或空输出时保留原生选项，下次继续探测 %j', failure => {
+    const readHelp = vi.fn().mockReturnValueOnce(failure).mockReturnValue({ ...ok, stdout: 'usage: bwrap [OPTIONS...]\n' });
+    expect(bwrapSupportsDisableUserns(process.execPath, { readHelp })).toBe(true);
+    expect(bwrapSupportsDisableUserns(process.execPath, { readHelp })).toBe(false);
+    expect(readHelp).toHaveBeenCalledTimes(2);
+  });
+
+  it('无法 stat 时使用本次帮助结果并跳过缓存', () => {
+    const readHelp = vi.fn()
+      .mockReturnValueOnce({ ...ok, stdout: 'usage: bwrap [OPTIONS...]\n' })
+      .mockReturnValueOnce({ ...ok, stdout: '--disable-userns' });
+    const path = join(process.execPath, 'missing');
+    expect(bwrapSupportsDisableUserns(path, { readHelp })).toBe(false);
+    expect(bwrapSupportsDisableUserns(path, { readHelp })).toBe(true);
+  });
+});
+
+describe('bwrap userns 密封决策（setuid 感知）', () => {
+  afterEach(__testOnly_resetBwrapCapabilityCache);
+  const helpWithFlag = { status: 0 as const, signal: null, stdout: '  --disable-userns\n' };
+  const helpLegacy = { status: 0 as const, signal: null, stdout: 'usage: bwrap [OPTIONS...]\n' };
+
+  it('非 setuid 且帮助支持时走 native 配对', () => {
+    const root = tmp('bwrap-seal-');
+    try {
+      const path = fakeExecutable(join(root, 'bwrap'));
+      const decision = bwrapUsernsSeal(path, {
+        readHelp: () => helpWithFlag,
+        statFile: () => ({ mode: 0o100755, uid: 0 }),
+      });
+      expect(decision).toEqual({ seal: 'native', setuid: false });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('非 setuid 旧版走 seccomp 回退', () => {
+    const root = tmp('bwrap-seal-');
+    try {
+      const path = fakeExecutable(join(root, 'bwrap'));
+      const decision = bwrapUsernsSeal(path, {
+        readHelp: () => helpLegacy,
+        statFile: () => ({ mode: 0o100755, uid: 0 }),
+      });
+      expect(decision).toEqual({ seal: 'seccomp', setuid: false });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('setuid-root bwrap 即使帮助支持也强制 seccomp，避免 --unshare-user 的 uid map EINVAL', () => {
+    const root = tmp('bwrap-seal-');
+    try {
+      const path = fakeExecutable(join(root, 'bwrap'));
+      const decision = bwrapUsernsSeal(path, {
+        readHelp: () => helpWithFlag,
+        statFile: () => ({ mode: 0o104755, uid: 0 }),
+      });
+      expect(decision).toEqual({ seal: 'seccomp', setuid: true });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+describe('bwrap --ro-bind-fd 能力探测', () => {
+  const ok = { status: 0, signal: null };
+  afterEach(__testOnly_resetBwrapCapabilityCache);
+
+  it('识别 0.10+/Debian 安全回填的选项，旧帮助文本判为不支持', () => {
+    const newHelp = '    --bind-fd FD DEST            Bind open directory or path fd on DEST\n'
+      + '    --ro-bind-fd FD DEST         Bind open directory or path fd read-only on DEST\n';
+    const oldHelp = 'usage: bwrap [OPTIONS...]\n  --ro-bind SRC DEST\n';
+    const probe = (stdout: string) => bwrapSupportsRoBindFd('/usr/bin/bwrap', { readHelp: () => ({ ...ok, stdout }) });
+    expect(probe(newHelp)).toBe(true);
+    __testOnly_resetBwrapCapabilityCache();
+    expect(probe(oldHelp)).toBe(false);
+    __testOnly_resetBwrapCapabilityCache();
+    // 不能把 --ro-bind 前缀误判成 --ro-bind-fd。
+    expect(probe('  --ro-bind SRC DEST\n')).toBe(false);
+  });
+
+  it('空帮助视为明确不支持并缓存，不会误判前缀', () => {
+    const readHelp = vi.fn().mockReturnValue({ ...ok, stdout: '' });
+    expect(bwrapSupportsRoBindFd(process.execPath, { readHelp })).toBe(false);
+    expect(bwrapSupportsRoBindFd(process.execPath, { readHelp })).toBe(false);
+    expect(readHelp).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { status: 1, signal: null }, { ...ok, error: new Error('ENOENT') },
+    { status: null, signal: 'SIGTERM' },
+  ])('探测失败时保守降级为普通 path bind，且不缓存、下次重新探测 %j', failure => {
+    const readHelp = vi.fn().mockReturnValueOnce(failure).mockReturnValue({ ...ok, stdout: '  --ro-bind-fd FD DEST\n' });
+    expect(bwrapSupportsRoBindFd(process.execPath, { readHelp })).toBe(false);
+    expect(bwrapSupportsRoBindFd(process.execPath, { readHelp })).toBe(true);
+    expect(readHelp).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe('bwrap executable resolution', () => {
   afterEach(() => { __testOnly_resetBwrapWarnings(); vi.restoreAllMocks(); });

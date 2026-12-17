@@ -19,39 +19,32 @@ import { getBot, getOwnerOpenId, resolveReplyDelivery } from '../bot-registry.js
 import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { logger } from '../utils/logger.js';
 import { zeroPromptInjectionForBot, type PromptInjection } from './prompt-injection.js';
-import { supportsTranscriptReplyDeliveryForBot, supportsZeroPromptInjection, type ZeroPromptSandboxValue } from './zero-prompt-support.js';
+import { openCodeTranscriptEnvironment, supportsTranscriptReplyDeliveryForBot, supportsZeroPromptInjection, type OpenCodeTranscriptEnvOverrides, type ZeroPromptSandboxValue } from './zero-prompt-support.js';
+import { resolveSessionEnv, type SessionEnvBotInput } from './session-env-resolve.js';
 
-export type ReplyDelivery = 'send' | 'transcript';
+// 缺省值与类型在叶子模块（无 bot-registry 依赖），企微网关等独立进程也能直接用；这里原样转出。
+import { defaultReplyDeliveryFor, type ReplyDelivery } from './reply-delivery-default.js';
+export { defaultReplyDeliveryFor };
+export type { ReplyDelivery };
 
 /** 能力判据在 zero-prompt-support（无 bot-registry 依赖的叶子模块）实现，这里原样
  *  转出：daemon / worker-pool / dashboard / 测试的既有导入路径不变，且 config 写盘
  *  不变量可以直接用叶子模块而不必经本文件绕回 bot-registry 形成 import 环。 */
 export { supportsTranscriptReplyDelivery } from '../services/structured-bridge-clis.js';
-export { supportsTranscriptReplyDeliveryForBot } from './zero-prompt-support.js';
+export { supportsTranscriptReplyDeliveryForBot, openCodeTranscriptEnvironment } from './zero-prompt-support.js';
 export type { TranscriptDeliveryCapabilityOpts } from './zero-prompt-support.js';
 
-/**
- * 未显式配置时的缺省投递方式：除 doubao 外**一律 `send`**——模型照旧自己执行
- * `botmux send` 发送回复。doubao 是唯一例外（缺省 `transcript`），原因见函数体注释。
- *
- * 「自动转发最终回复」（`replyDelivery: "transcript"`）在其余 CLI 上默认关闭（opt-in）：
- * 它改的不只是投递路径，还会改写系统提示、去掉逐轮 `<botmux_reminder>`、并让 solo
- * 会话的信封去壳，且 `/adopt` 不再按内容识别这类会话。交给使用者在 Dashboard 或
- * bots.json 里按需显式打开；验证成熟后再评估是否改为默认。
- *
- * 只按 CLI 判，不看沙盒：doubao 在 scratch 沙盒下采集不到，这一层仍返回 `transcript`，
- * 由 `effectiveReplyDelivery` 在运行时按沙盒回落 `send`（缺省值回落不告警，只有显式
- * 配置的 transcript 回落才告警）。Dashboard 的「当前 CLI 默认」展示也取这里。
- */
-export function defaultReplyDeliveryFor(cliId: string | undefined): ReplyDelivery {
-  // Doubao 例外，缺省 transcript：它的工具命令由账号级常驻 `doubao --type=service`
-  // 进程执行，所有 TUI 共用一个；该进程的环境变量与进程树来自**第一个**拉起它的
-  // 终端，而不是当前收到消息的会话。模型自己跑 `botmux send` 时，provenance 会按
-  // 那棵进程树解析出别的会话（甚至别的 bot），回复被投到错误的群/身份下。
-  // 自动转发最终回复模式下 daemon 从本会话 assignment.md / trajectory.jsonl 收最终
-  // 回复，系统提示也不再教 `botmux send`，绕开这条串号路径。显式写 `send` 仍可退回。
-  if (cliId === 'doubao') return 'transcript';
-  return 'send';
+/** New-session/config view: compose the same global + bot sessionEnv layers that
+ * forkWorker sends in init. Reading only bot.env misses a global XDG override and
+ * can generate a transcript prompt before the worker degrades to send. */
+export function openCodeTranscriptEnvironmentForBot(
+  bot: SessionEnvBotInput,
+): ReturnType<typeof openCodeTranscriptEnvironment> {
+  const resolved = resolveSessionEnv({ bot, backendType: bot.backendType ?? 'pty' });
+  return openCodeTranscriptEnvironment(process.env, {
+    env: resolved.env,
+    envUnset: resolved.envUnset,
+  });
 }
 
 /** Pre-snapshot default (before BOTMUX_REPLY_DELIVERY existed in pane env):
@@ -82,13 +75,18 @@ export function effectiveReplyDelivery(
   larkAppId: string | undefined,
   cliId: string | undefined,
   promptInjection?: PromptInjection,
-  opts?: { sessionSandbox?: ZeroPromptSandboxValue; legacyDefault?: boolean },
+  opts?: { sessionSandbox?: ZeroPromptSandboxValue; sessionEnv?: OpenCodeTranscriptEnvOverrides; legacyDefault?: boolean },
 ): ReplyDelivery {
   if (!larkAppId) return 'send';
   const zeroPrompt = zeroPromptInjectionForBot(larkAppId, cliId, promptInjection);
   let configured: ReplyDelivery | undefined;
   let sandbox: ZeroPromptSandboxValue | undefined;
+  let openCodeEnv: ReturnType<typeof openCodeTranscriptEnvironment>;
   try {
+    const cfg = getBot(larkAppId).config;
+    openCodeEnv = opts?.sessionEnv
+      ? openCodeTranscriptEnvironment(process.env, opts.sessionEnv)
+      : openCodeTranscriptEnvironmentForBot(cfg);
     configured = resolveReplyDelivery(larkAppId);
     if (opts?.sessionSandbox !== undefined) {
       // 冻结值是该会话 spawn 时的 config 侧决策，但 worker 实际跑的沙盒还要
@@ -110,7 +108,6 @@ export function effectiveReplyDelivery(
           ? 'oncall'
           : frozen;
     } else {
-      const cfg = getBot(larkAppId).config;
       // 机器级 BOTMUX_SANDBOX 开关不会 materialise 进 cfg（与零注入同一约定，见
       // zero-prompt-support.ts 的 resolveLocalSandboxMode 说明）：只看 cfg.sandbox
       // 会在 BOTMUX_SANDBOX=scratch 时把 transcript 下发给一个采集已关的 cursor，
@@ -131,7 +128,7 @@ export function effectiveReplyDelivery(
   const wanted: ReplyDelivery = configured
     ?? (opts?.legacyDefault ? legacyDefaultReplyDeliveryFor(cliId) : defaultReplyDeliveryFor(cliId));
   if (wanted !== 'transcript') return 'send';
-  if (supportsTranscriptReplyDeliveryForBot(cliId, { sandbox })) return 'transcript';
+  if (supportsTranscriptReplyDeliveryForBot(cliId, { sandbox, ...openCodeEnv })) return 'transcript';
   // 缺省值回落是预期内的（如 scratch 沙盒下的 cursor / doubao），不告警；只有使用者
   // 显式写了 transcript 却用不上时才提示一次。
   if (configured !== 'transcript') return 'send';

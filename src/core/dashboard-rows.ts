@@ -21,8 +21,17 @@ import { sessionSandboxDrift, type SandboxMode } from '../adapters/cli/sandbox-m
 import { type Brand, chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js';
 import { getSessionUsageWithContext, type SessionTokenUsage } from './cost-calculator.js';
 import { buildContextUsage } from './session-context-usage.js';
+import { sanitizeSessionUsageCredits } from './dashboard-usage-patch.js';
+import { mergeAtomcodeLiveUsageWithRowUsage } from '../services/atomcode-live-notifications.js';
+import {
+  boundQoderAvailableCommands,
+  mergeQoderLiveUsageWithRowUsage,
+  sanitizeQoderRuntimeMode,
+  type QoderAvailableCommandSummary,
+} from '../services/qoder-live-notifications.js';
 import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
+import { sessionTraexHome, traexHomeFromSpawn } from '../services/transcript-resolver.js';
 import { config } from '../config.js';
 import { readSessionOpenTodos } from '../services/todo-state.js';
 import { normalizeRemoteRunnerTurnTodos } from '../adapters/backend/remote-runner-protocol.js';
@@ -38,8 +47,20 @@ import { sessionExecutionActivity } from './session-execution-activity.js';
 import type { ExecutionActivity } from './execution-activity.js';
 import { supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
 import { isActiveTurnSilentSchedule } from './silent-schedule-turns.js';
+import { listPendingAsks } from './ask-broker.js';
+import { isPermissionApprovalAsk } from './ask-hook/types.js';
+import { hasReportedCliInputBacklog } from './cli-input-backlog.js';
+import { composeSessionQueueState, type SessionQueueState } from './session-queue-state.js';
+import { sessionDisplayPreview } from './session-display-preview.js';
+import type { SessionDisplayFields } from './session-display-title.js';
 
 export interface SessionRow extends SessionMessagePreview {
+  /** Authenticated display data. The anonymous projector drops preview* on both snapshots and SSE. */
+  previewCliTitle?: string | null;
+  previewFixedTitle?: boolean;
+  previewTaskSince?: number;
+  nativeSessionTitleUserDefined?: boolean;
+  previewRuntime?: SessionDisplayFields['previewRuntime'];
   waiting?: SessionWaiting | null;
   /** Current-turn execution observation (working rows only). */
   executionActivity?: ExecutionActivity;
@@ -60,6 +81,12 @@ export interface SessionRow extends SessionMessagePreview {
   sandboxDrift?: { session: SandboxMode; current: SandboxMode };
   cliInstanceId?: string;
   cliInstanceSource?: string;
+  /** Native CLI session id, when known. Lets IPC-spawned CLI consumers read
+   *  transcripts deterministically instead of reverse-mapping via the CLI's
+   *  state DB; omitted when the session has no native id yet. */
+  cliSessionId?: string;
+  /** Distinguishes managed import usage from retained old-worker adoption. */
+  projectImportSource?: Session['projectImportSource'];
   creationSource?: string;
   workspace?: WorkspaceMetadata | null;
   sessionId: string;
@@ -79,10 +106,24 @@ export interface SessionRow extends SessionMessagePreview {
    * sessions expose a basename-derived legacy identity. */
   runtimeId?: string;
   runtimeDisplayName?: string;
+  /** Live permission/execution mode reported by the executor (e.g. Qoder ACP `currentModeId`). */
+  runtimeMode?: string;
+  /** True for Qoder sessions where `disableCliBypass` blocks switching into `yolo` mode. */
+  qoderModeBypassBlocked?: boolean;
+  /** Live CLI-native ACP slash commands advertised by Qoder CLI (`available_commands_update`). */
+  qoderAvailableCommands?: QoderAvailableCommandSummary[];
   entryAgent?: NonNullable<Session['cliLaunchSnapshot']>['entryAgent'];
   entryAgentHit?: Session['entryAgentHit'];
   status: StreamStatus | 'closed' | 'dormant';
   adopt: boolean;
+  /**
+   * Daemon-resolved TraeX child data root for CLI consumers. The daemon holds
+   * the authoritative launch/adoption facts (`adoptedFrom`,
+   * `cliLaunchSnapshot`/skipBotSet) that the compact IPC row omits; a short-lived
+   * CLI re-resolving TRAE_HOME from a second store lookup can miss and fall
+   * back to the bot one-shot env. Only present for TraeX sessions.
+   */
+  traeHome?: string;
   spawnedAt: number;
   lastMessageAt: number;
   closedAt?: number;
@@ -144,6 +185,14 @@ export interface SessionRow extends SessionMessagePreview {
   /** Dashboard「创建会话」入待办池：会话已建但 CLI 未起（parked），等激活才开跑。
    *  前端据此在卡片上显示「待开始 / 开始」入口、并把卡片钉在待办池列。 */
   queued?: boolean;
+  /** The live worker owns input that its CLI has not accepted yet (for example,
+   * behind native /rename). Unlike `queued`, this never means parked/not-running. */
+  inputPending?: boolean;
+  /** Per-session pending input queue telemetry from the live worker (plus any
+   *  buffered queued-activation tail entries). Absent when queue telemetry is
+   *  unavailable — consumers must project `unknown`, never `0`. */
+  queueState?: SessionQueueState;
+  executionCapacity?: Session['executionCapacity'];
   /** Live or dormant row waiting for its opening / promoted-tail submission ACK
    *  to clear the durable queued-activation gate. Omitted once settled. */
   queuedActivationPending?: boolean;
@@ -153,6 +202,10 @@ export interface SessionRow extends SessionMessagePreview {
   /** A TUI prompt card is open and waiting for the user's choice.
    *  Feeds the board view's needs-you column. */
   tuiPromptActive?: boolean;
+  /** A native permission card (PermissionRequest hook) is waiting for the
+   *  user; the worker suppresses the TUI notice meanwhile, so tuiPromptActive
+   *  stays false. Feeds the needs-you column too. */
+  permissionPromptActive?: boolean;
   /** The agent raised a hand (`botmux send --attention`) — it hit a blocker
    *  needing human intervention. Carries the human-readable reason so the
    *  board/overview can show *why* at a glance, plus `at` (epoch ms when it
@@ -161,8 +214,14 @@ export interface SessionRow extends SessionMessagePreview {
   agentAttention?: { kind: string; reason: string; at: number; source?: 'agent' };
   /** 最近一轮的结果（core/session-task-status.ts）。缺失 = 读不到，前端归空闲。 */
   lastTurn?: SessionLastTurn;
+  /** Durable agent blockers used to restore needs-you before a terminal exists. */
+  turnDeliveryBlocks?: Session['turnDeliveryBlocks'];
   /** Main turn ended but this many background tasks are still running (live rows only). */
   backgroundTaskCount?: number;
+  /** True only when the live busy status is held solely by background tasks after
+   *  the latest managed turn completed, with no newer managed turn or direct/wake
+   *  live-work episode open. */
+  backgroundOnly?: boolean;
   /** True only while a live busy turn is proven to be a silent scheduled run
    *  (no newer non-silent turn has opened on this session). */
   activeTurnSilentSchedule?: boolean;
@@ -175,10 +234,14 @@ export interface SessionRow extends SessionMessagePreview {
   openTodos?: { total: number; done: number; remaining: number; hasInProgress: boolean; items: Array<{ status: string; text: string }> };
   /** Native Agent CLI token usage for this session. Null means unavailable. */
   tokenUsage?: SessionTokenUsage | null;
+  /** Cumulative provider credit consumption (e.g. Qoder hosted subscription
+   *  models). Omitted when unavailable, non-billable, or zero. */
+  credits?: number;
   /** How full the context is right now (latest request's prompt size, window,
-   *  compactions). Computed together with `tokenUsage` from the same transcript
-   *  read, so it is absent whenever token scans are skipped (bulk lists) or the
-   *  CLI/transcript cannot prove a measurement. Feeds `botmux observe`. */
+   *  compactions, or native `percentUsed` for ratio-only models). Computed
+   *  together with `tokenUsage` from the same transcript read, so it is absent
+   *  whenever token scans are skipped (bulk lists) or the CLI/transcript cannot
+   *  prove a measurement. Feeds `botmux observe`. */
   contextUsage?: ObserveContext;
   /** Worker process PID, active rows only. Used by dashboard resource attribution. */
   workerPid?: number;
@@ -203,9 +266,13 @@ export interface SessionRow extends SessionMessagePreview {
   gitBranch?: string;
   /** Per-turn reply anchors — `botmux send` prefers these over the topic root. */
   replyTargets?: Record<string, ReplyTargetEntry>;
+  /** Retained incoming-message contexts; `botmux send --reply-to` accepts only these ids. */
+  turnReplyContexts?: Session['turnReplyContexts'];
   currentReplyTarget?: Session['currentReplyTarget'];
   quoteTargetId?: string;
   quoteTargetSenderOpenId?: string;
+  quoteTargetSenderIsBot?: boolean;
+  lastCallerOpenId?: string;
   codexAppDispatchLedger?: CodexAppDispatchLedgerEntry[];
 }
 
@@ -222,16 +289,29 @@ export function queuedActivationRowFields(
 function composeSendRoutingFields(
   s: Session,
   runtimeCurrentReplyTarget?: Session['currentReplyTarget'],
+  opts?: DashboardRowOptions,
 ): Pick<
   SessionRow,
-  'replyTargets' | 'currentReplyTarget' | 'quoteTargetId' | 'quoteTargetSenderOpenId' | 'codexAppDispatchLedger'
+  | 'replyTargets'
+  | 'turnReplyContexts'
+  | 'currentReplyTarget'
+  | 'quoteTargetId'
+  | 'quoteTargetSenderOpenId'
+  | 'quoteTargetSenderIsBot'
+  | 'lastCallerOpenId'
+  | 'codexAppDispatchLedger'
 > {
   const currentReplyTarget = runtimeCurrentReplyTarget ?? s.currentReplyTarget;
   return {
     ...(s.replyTargets ? { replyTargets: s.replyTargets } : {}),
+    ...(opts?.includeTurnReplyContexts !== false && s.turnReplyContexts
+      ? { turnReplyContexts: s.turnReplyContexts }
+      : {}),
     ...(currentReplyTarget ? { currentReplyTarget } : {}),
     ...(s.quoteTargetId ? { quoteTargetId: s.quoteTargetId } : {}),
     ...(s.quoteTargetSenderOpenId ? { quoteTargetSenderOpenId: s.quoteTargetSenderOpenId } : {}),
+    ...(s.quoteTargetSenderIsBot !== undefined ? { quoteTargetSenderIsBot: s.quoteTargetSenderIsBot } : {}),
+    ...(s.lastCallerOpenId ? { lastCallerOpenId: s.lastCallerOpenId } : {}),
     ...(s.codexAppDispatchLedger ? { codexAppDispatchLedger: s.codexAppDispatchLedger } : {}),
   };
 }
@@ -292,12 +372,13 @@ export function sessionLastActivityAtMs(s: Session): number {
 
 interface SessionRowUsage {
   tokenUsage: SessionTokenUsage | null;
+  credits?: number;
   contextUsage?: ObserveContext;
 }
 
 /** One transcript read (via the shared stat/incremental cache) feeds both the
  *  cumulative token totals and the context gauge — never two scans. */
-function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
+function readSessionRowUsage(s: Session, workingDir?: string, opts?: DashboardRowOptions): SessionRowUsage {
   const cliId = s.cliId ?? 'unknown';
   const { snapshot, contextObservation } = getSessionUsageWithContext({
     cliId,
@@ -305,6 +386,8 @@ function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
     cliSessionId: s.cliSessionId,
     cwd: workingDir ?? s.workingDir,
     larkAppId: s.larkAppId,
+    ...(cliId === 'traex' ? { traeHome: sessionTraexHome(s.sessionId, s.larkAppId, workingDir ?? s.workingDir) } : {}),
+    ...(opts?.fresh !== undefined ? { fresh: opts.fresh } : {}),
   });
   // A Remote Runner transcript lives behind the provider boundary; the
   // daemon-host resolver would be reading the wrong filesystem.
@@ -316,21 +399,31 @@ function readSessionRowUsage(s: Session, workingDir?: string): SessionRowUsage {
     try { statuslineWindowTokens = readStatuslineSnapshot(config.session.dataDir, s.sessionId)?.contextWindowTokens; }
     catch { /* best-effort: the window is optional */ }
   }
+  const credits = sanitizeSessionUsageCredits(snapshot.credits);
   const contextUsage = buildContextUsage({ snapshot, contextObservation, statuslineWindowTokens });
-  return { tokenUsage: snapshot.tokens, ...(contextUsage ? { contextUsage } : {}) };
+  return {
+    tokenUsage: snapshot.tokens,
+    ...(credits !== undefined ? { credits } : {}),
+    ...(contextUsage ? { contextUsage } : {}),
+  };
 }
 
-function sessionOpenTodos(s: Session, workingDir?: string, fresh?: boolean): SessionRow['openTodos'] {
+const observedTodos = new WeakMap<Session, SessionRow['openTodos']>();
+
+function sessionOpenTodos(s: Session, workingDir?: string, opts?: DashboardRowOptions): SessionRow['openTodos'] {
   const remotePersisted = normalizeRemoteRunnerTurnTodos(s.openTodos);
   if (remotePersisted) return remotePersisted;
-  return readSessionOpenTodos({
+  if (opts?.includeTranscriptTodos === false) return observedTodos.get(s);
+  const todos = readSessionOpenTodos({
     cliId: s.cliId ?? 'unknown',
     sessionId: s.sessionId,
     cliSessionId: s.cliSessionId,
     cwd: workingDir ?? s.workingDir,
     larkAppId: s.larkAppId,
-    fresh,
+    fresh: opts?.fresh,
   }) ?? undefined;
+  observedTodos.set(s, todos);
+  return todos;
 }
 
 function directChatDisplayName(s: Session, larkAppId?: string): string | undefined {
@@ -373,6 +466,108 @@ function sessionRuntimeFields(s: Session): Pick<SessionRow, 'runtimeId' | 'runti
   return {};
 }
 
+/** Authoritative native CLI session id for IPC row projection.
+ *
+ *  An adopted session's external target id beats any stale managed id, EXCEPT
+ *  when a managed resume-import is active or pending (the worker owns the CLI
+ *  rather than observing an external adopt target). */
+function effectiveNativeSessionId(
+  session: Session,
+  liveAdoptedFrom?: DaemonSession['adoptedFrom'],
+): string | undefined {
+  if (session.pendingSharedResumeImport || session.projectImportSource === 'resume_import') {
+    return session.cliSessionId ?? session.pendingSharedResumeImport;
+  }
+  return session.adoptedFrom?.sessionId ?? liveAdoptedFrom?.sessionId ?? session.cliSessionId;
+}
+
+/** Authoritative TraeX home for the compact IPC row.
+ *
+ *  For a LIVE daemon session, prefer `confirmedTraeHome` (updated only on
+ *  confirmed spawn `ready` or correlated `restart_result: succeeded`, never
+ *  optimistically on restart IPC send). Adopted sessions bypass `spawnInit`'s
+ *  bot-env overlay because `pinWorkerTraeHome` is a no-op for `adoptMode:true`.
+ *  Warm persistent reattach without a prior confirmed home also refuses to
+ *  treat the reattaching request's `initConfig` as proof of the surviving CLI.
+ *  For dormant/persisted/closed rows there is no live generation; resolve from
+ *  persisted launch facts + current bot config (same best-effort as the other
+ *  usage producers). Never throws: a failure omits the field and the CLI falls
+ *  back to its local resolution. */
+function traexHomeRowField(input: {
+  cliId?: string;
+  session: Session;
+  cwd?: string;
+  adopted?: boolean;
+  confirmedTraeHome?: string;
+  spawnInit?: DaemonSession['initConfig'];
+  allowSpawnInitFallback?: boolean;
+}): Pick<SessionRow, 'traeHome'> | Record<string, never> {
+  if (input.cliId !== 'traex') return {};
+  try {
+    // While an import is deferred (or its native-id receipt beat ready), the
+    // confirmed home and adopt init still belong to the old external worker.
+    // Usage addresses the selected managed target instead. Ready commits the
+    // replacement's confirmed home and clears adoption in the same update.
+    const managedImportAwaitingHandoff = input.session.projectImportSource === 'resume_import'
+      && (input.adopted === true || Boolean(input.session.adoptedFrom) || input.spawnInit?.adoptMode === true);
+    if (input.confirmedTraeHome && !managedImportAwaitingHandoff) {
+      return { traeHome: input.confirmedTraeHome };
+    }
+    const isAdopted = input.session.projectImportSource !== 'resume_import'
+      && (input.adopted === true
+        || Boolean(input.session.adoptedFrom)
+        || input.spawnInit?.adoptMode === true);
+    if (!isAdopted && !managedImportAwaitingHandoff && input.allowSpawnInitFallback !== false) {
+      const init = input.spawnInit;
+      if (init && (init.env || init.envUnset || init.envPolicy)) {
+        return {
+          traeHome: traexHomeFromSpawn({
+            env: init.env,
+            envUnset: init.envUnset,
+            envPolicy: init.envPolicy,
+            cwd: input.cwd,
+          }),
+        };
+      }
+    }
+    return {
+      traeHome: sessionTraexHome(input.session.sessionId, input.session.larkAppId, input.cwd, {
+        adopted: isAdopted || undefined,
+        session: input.session,
+      }),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function isQoderBypassBlockedForRow(ds: DaemonSession): boolean {
+  if (ds.initConfig?.disableCliBypass === true) return true;
+  try {
+    return getBot(ds.larkAppId).config.disableCliBypass === true;
+  } catch {
+    return false;
+  }
+}
+
+function qoderLiveMetadataFields(
+  ds: DaemonSession,
+): Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands' | 'qoderModeBypassBlocked'> {
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+  if (cliId && cliId !== 'qodercli') return {};
+  const out: Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands' | 'qoderModeBypassBlocked'> = {};
+  const mode = sanitizeQoderRuntimeMode(ds.activeRuntimeMode);
+  if (mode !== undefined) out.runtimeMode = mode;
+  if (Array.isArray(ds.qoderAvailableCommands)) {
+    const bounded = boundQoderAvailableCommands(ds.qoderAvailableCommands);
+    if (bounded !== undefined) out.qoderAvailableCommands = bounded;
+  }
+  if (cliId === 'qodercli' && isQoderBypassBlockedForRow(ds)) {
+    out.qoderModeBypassBlocked = true;
+  }
+  return out;
+}
+
 function modelPinField(s: Session, ds?: DaemonSession): Pick<SessionRow, 'modelPin'> {
   if (!s.modelPin) return {};
   let cfg: { cliId?: string } | undefined;
@@ -403,16 +598,37 @@ export interface DashboardRowOptions {
    * on-demand usage.
    */
   includeTokenUsage?: boolean;
+  includeTranscriptTodos?: boolean;
+  /** Per-turn frozen reply contexts (up to 256 entries/session); needed by
+   *  `GET /api/sessions/:id` (`botmux send`), omitted on bulk list snapshots. */
+  includeTurnReplyContexts?: boolean;
 }
+
+/** A fleet snapshot may contain thousands of cold sessions. Read transcripts
+ * only when composing an individual session's live update or detail. */
+export const bulkDashboardRowOptions = {
+  includeTokenUsage: false,
+  includeTranscriptTodos: false,
+  includeTurnReplyContexts: false,
+} as const;
 
 function maybeSessionRowUsage(
   s: Session,
   workingDir: string | undefined,
   opts?: DashboardRowOptions,
   opts2?: { usePersistedSnapshot?: boolean },
+  ds?: DaemonSession,
 ): SessionRowUsage {
   if (opts2?.usePersistedSnapshot && s.tokenUsage !== undefined) return { tokenUsage: s.tokenUsage };
-  return opts?.includeTokenUsage === false ? { tokenUsage: null } : readSessionRowUsage(s, workingDir);
+  if (opts?.includeTokenUsage === false) return { tokenUsage: null };
+  const base = readSessionRowUsage(s, workingDir, opts);
+  if (ds?.qoderLiveUsage && (!s.cliId || s.cliId === 'qodercli')) {
+    return mergeQoderLiveUsageWithRowUsage(base, ds.qoderLiveUsage, s.cliSessionId);
+  }
+  if (ds?.atomcodeLiveUsage && (!s.cliId || s.cliId === 'atomcode')) {
+    return mergeAtomcodeLiveUsageWithRowUsage(base, ds.atomcodeLiveUsage, s.cliSessionId);
+  }
+  return base;
 }
 
 export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptions): SessionRow {
@@ -429,6 +645,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
         ? 'dormant'
         : (ds.lastScreenStatus ?? (ds.workerReady === true ? 'working' : 'starting')));
   const activeTurnSilentSchedule = isActiveTurnSilentSchedule(ds, status);
+  const queueState = composeSessionQueueState(ds);
   return {
     sessionId: ds.session.sessionId,
     larkAppId: ds.larkAppId,
@@ -443,10 +660,18 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     } : {}),
     cliInstanceId: ds.session.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: ds.session.cliInstanceBinding?.source,
+    ...(ds.session.projectImportSource ? { projectImportSource: ds.session.projectImportSource } : {}),
+    // For an adopted session the adopted target's native id is authoritative,
+    // except while a managed resume-import supersedes it.
+    ...(effectiveNativeSessionId(ds.session, ds.adoptedFrom)
+      ? { cliSessionId: effectiveNativeSessionId(ds.session, ds.adoptedFrom) }
+      : {}),
     creationSource: ds.session.creationSource,
     entryAgent: ds.session.entryAgentHit?.agent ?? ds.session.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: ds.session.entryAgentHit,
     ...sessionRuntimeFields(ds.session),
+    ...sessionDisplayPreview(ds.session, ds),
+    ...qoderLiveMetadataFields(ds),
     ...modelPinField(ds.session, ds),
     // 待办池(queued)会话 CLI 没起，不该算「忙」——报 'idle' 免得 overview 的忙碌
     // 计数/小圆点把它当在跑。看板列由 deriveKanbanColumn 按手动 backlog 定，不受此影响。
@@ -459,6 +684,25 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     // spawn — previously sat in「启动中」for minutes; project them as working.
     status,
     adopt: !!ds.adoptedFrom,
+    // traeHome resolution does synchronous env/config work; only the
+    // per-session detail path (opts unset) needs it. Bulk list snapshots pass
+    // includeTokenUsage:false and must not pay one config read per row.
+    ...(opts?.includeTokenUsage !== false
+      ? traexHomeRowField({
+          cliId: ds.session.projectImportSource === 'resume_import'
+            ? ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId
+            : ds.session.adoptedFrom?.cliId
+              ?? ds.adoptedFrom?.cliId
+              ?? ds.session.cliLaunchSnapshot?.cliId
+              ?? ds.session.cliId,
+          session: ds.session,
+          cwd: ds.workingDir ?? ds.session.workingDir ?? ds.session.adoptedFrom?.cwd ?? ds.adoptedFrom?.cwd,
+          adopted: Boolean(ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode),
+          confirmedTraeHome: ds.confirmedTraeHome,
+          spawnInit: ds.initConfig,
+          allowSpawnInitFallback: !ds.persistentReattachUnconfirmedTraeHome && !ds.inPlaceRestartTurnTerminalPending,
+        })
+      : {}),
     spawnedAt: sessionCreatedAtMs(ds.session) || ds.spawnedAt,
     lastMessageAt,
     ...(lastActivityAt > 0 ? { lastActivityAt } : {}),
@@ -500,8 +744,13 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(topicId ? { threadId: topicId } : {}),
     pendingRepo: !!ds.pendingRepo,
     queued: !!ds.session.queued,
+    ...(hasReportedCliInputBacklog(ds) ? { inputPending: true as const } : {}),
+    ...(queueState ? { queueState } : {}),
+    executionCapacity: ds.session.executionCapacity,
     ...queuedActivationRowFields(ds.session),
     tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
+    permissionPromptActive: listPendingAsks().some(ask =>
+      ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId && isPermissionApprovalAsk(ask)),
     agentAttention: ds.agentAttention
       ? {
           kind: ds.agentAttention.kind,
@@ -511,16 +760,18 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
         }
       : undefined,
     ...(ds.session.lastTurn ? { lastTurn: ds.session.lastTurn } : {}),
+    ...(ds.session.turnDeliveryBlocks ? { turnDeliveryBlocks: ds.session.turnDeliveryBlocks } : {}),
     ...(ds.backgroundTaskCount !== undefined ? { backgroundTaskCount: ds.backgroundTaskCount } : {}),
+    ...(ds.backgroundOnly === true ? { backgroundOnly: true } : {}),
     ...(activeTurnSilentSchedule ? { activeTurnSilentSchedule: true } : {}),
     ...(ds.busySinceAt !== undefined ? { busySinceAt: ds.busySinceAt } : {}),
-    ...maybeSessionRowUsage(ds.session, ds.workingDir, opts),
-    openTodos: sessionOpenTodos(ds.session, ds.workingDir, opts?.fresh),
+    ...maybeSessionRowUsage(ds.session, ds.workingDir, opts, undefined, ds),
+    openTodos: sessionOpenTodos(ds.session, ds.workingDir, opts),
     ...(ds.worker?.pid !== undefined ? { workerPid: ds.worker.pid } : {}),
     ...(ds.adoptedFrom?.originalCliPid !== undefined ? { adoptCliPid: ds.adoptedFrom.originalCliPid } : {}),
     ...sandboxDriftField(ds.session),
     ...buildSessionMessagePreview(ds.session),
-    ...composeSendRoutingFields(ds.session, ds.currentReplyTarget),
+    ...composeSendRoutingFields(ds.session, ds.currentReplyTarget, opts),
   };
 }
 
@@ -541,15 +792,31 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     } : {}),
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
+    ...(s.projectImportSource ? { projectImportSource: s.projectImportSource } : {}),
+    // Adopted target id wins over a stale pre-adopt managed cliSessionId,
+    // except when a managed resume-import supersedes it.
+    ...(effectiveNativeSessionId(s)
+      ? { cliSessionId: effectiveNativeSessionId(s) }
+      : {}),
     creationSource: s.creationSource,
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: s.entryAgentHit,
     ...sessionRuntimeFields(s),
+    ...sessionDisplayPreview(s),
     ...modelPinField(s),
     status: 'closed',
     ...closedResumabilityFields(s),
     ...(s.continuity ? { continuity: s.continuity } : {}),
     adopt: !!s.adoptedFrom,
+    ...(opts?.includeTokenUsage !== false
+      ? traexHomeRowField({
+          cliId: s.projectImportSource === 'resume_import'
+            ? s.cliLaunchSnapshot?.cliId ?? s.cliId
+            : s.adoptedFrom?.cliId ?? s.cliLaunchSnapshot?.cliId ?? s.cliId,
+          session: s,
+          cwd: s.workingDir ?? s.adoptedFrom?.cwd,
+        })
+      : {}),
     spawnedAt: sessionCreatedAtMs(s),
     lastMessageAt: s.closedAt ? (parseSessionTime(s.closedAt) ?? sessionLastActivityAtMs(s)) : sessionLastActivityAtMs(s),
     closedAt: s.closedAt ? Date.parse(s.closedAt) : undefined,
@@ -580,7 +847,7 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     ...(topicId ? { threadId: topicId } : {}),
     ...maybeSessionRowUsage(s, undefined, opts, { usePersistedSnapshot: true }),
     ...buildSessionMessagePreview(s),
-    ...composeSendRoutingFields(s),
+    ...composeSendRoutingFields(s, undefined, opts),
   };
 }
 
@@ -609,13 +876,29 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     } : {}),
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
     cliInstanceSource: s.cliInstanceBinding?.source,
+    ...(s.projectImportSource ? { projectImportSource: s.projectImportSource } : {}),
+    // Adopted target id wins over a stale pre-adopt managed cliSessionId,
+    // except when a managed resume-import supersedes it.
+    ...(effectiveNativeSessionId(s)
+      ? { cliSessionId: effectiveNativeSessionId(s) }
+      : {}),
     creationSource: s.creationSource,
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: s.entryAgentHit,
     ...sessionRuntimeFields(s),
+    ...sessionDisplayPreview(s),
     ...modelPinField(s),
     status: s.queued ? 'idle' : 'dormant',
     adopt: !!s.adoptedFrom,
+    ...(opts?.includeTokenUsage !== false
+      ? traexHomeRowField({
+          cliId: s.projectImportSource === 'resume_import'
+            ? s.cliLaunchSnapshot?.cliId ?? s.cliId
+            : s.adoptedFrom?.cliId ?? s.cliLaunchSnapshot?.cliId ?? s.cliId,
+          session: s,
+          cwd: s.workingDir ?? s.adoptedFrom?.cwd,
+        })
+      : {}),
     spawnedAt: sessionCreatedAtMs(s),
     lastMessageAt: sessionLastActivityAtMs(s),
     workingDir: s.workingDir,
@@ -643,14 +926,16 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     ...(topicLink ? { feishuThreadLink: topicLink } : {}),
     ...(topicId ? { threadId: topicId } : {}),
     queued: !!s.queued,
+    executionCapacity: s.executionCapacity,
     ...queuedActivationRowFields(s),
     ...(s.lastTurn ? { lastTurn: s.lastTurn } : {}),
+    ...(s.turnDeliveryBlocks ? { turnDeliveryBlocks: s.turnDeliveryBlocks } : {}),
     hasHistory: !!(s.cliId || s.lastCliInput || s.backendType || s.adoptedFrom),
     quarantined: !!s.restoreQuarantinedAt,
     ...(failedRestoreRows.has(s.sessionId) ? { restoreFailed: true as const } : {}),
     ...sandboxDriftField(s),
     ...maybeSessionRowUsage(s, undefined, opts),
     ...buildSessionMessagePreview(s),
-    ...composeSendRoutingFields(s),
+    ...composeSendRoutingFields(s, undefined, opts),
   };
 }

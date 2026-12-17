@@ -21,7 +21,7 @@
 // this, and every child it forks may see it unless a boundary strips it".
 import { config as dotenvConfig } from 'dotenv';
 import { DAEMON_ENV_KEYS } from '../cli/daemon-lifecycle-env.js';
-import { DASHBOARD_H5_ENV_PREFIX } from './child-env.js';
+import { DASHBOARD_H5_ENV_PREFIX, PEER_FORWARD_ENV_PREFIX } from './child-env.js';
 
 /**
  * Keys the dashboard process reads from ~/.botmux/.env, beyond
@@ -61,6 +61,12 @@ export const DASHBOARD_ENV_ALLOWLIST = [
   'FEISHU_USER_ACCESS_TOKEN',
   'BOTMUX_DASHBOARD_DEV_RELOAD',
   'BOTMUX_TMUX_SOCKET',
+  'BOTMUX_DURABLE_SESSION_GC_ENABLED',
+  'BOTMUX_DURABLE_SESSION_CLOSED_RETENTION_DAYS',
+  'BOTMUX_DURABLE_SESSION_SHADOW_RETENTION_DAYS',
+  'BOTMUX_DURABLE_SESSION_CORRUPT_RETENTION_DAYS',
+  'BOTMUX_DURABLE_SESSION_CAPACITY_LIMIT',
+  'BOTMUX_DURABLE_SESSION_GC_INTERVAL_MS',
   'http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY',
   'no_proxy', 'NO_PROXY', 'all_proxy', 'ALL_PROXY',
 ] as const;
@@ -77,7 +83,9 @@ const ALLOWED: ReadonlySet<string> = new Set<string>(DASHBOARD_ENV_ALLOWLIST);
  * drift into "loaded here, not stripped there".
  */
 export function isDashboardEnvKey(key: string): boolean {
-  return key.startsWith(DASHBOARD_H5_ENV_PREFIX) || ALLOWED.has(key);
+  return key.startsWith(DASHBOARD_H5_ENV_PREFIX)
+    || key.startsWith(PEER_FORWARD_ENV_PREFIX)
+    || ALLOWED.has(key);
 }
 
 /**

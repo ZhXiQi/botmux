@@ -11,6 +11,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { config } from '../src/config.js';
+import { resolveSessionDisplayTitle } from '../src/core/session-display-title.js';
 import {
   composeRowFromActive,
   composeRowFromClosed,
@@ -26,7 +27,9 @@ import {
   publishNativeTopicLinkPatch,
   publishSessionMessagePreviewPatch,
 } from '../src/core/session-activity.js';
+import { publishSessionCliTitlePreview, publishSessionRuntimePreview } from '../src/core/session-display-preview.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
+import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
 import { Aggregator } from '../src/dashboard/aggregator.js';
 import { fillNativeTopicId } from '../src/core/native-topic-id.js';
 import { attentionWaitSince } from '../src/dashboard/web/ui.js';
@@ -36,6 +39,7 @@ import {
   resetTerminalProxy,
 } from '../src/core/terminal-url.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { recordWorkerCliInputBacklog } from '../src/core/cli-input-backlog.js';
 
 function makeDs(overrides: Partial<DaemonSession> = {}): DaemonSession {
   return {
@@ -72,6 +76,74 @@ function collectEvents(): DashboardEvent[] {
 collectEvents.off = () => {};
 
 describe('attention signals', () => {
+  it('refreshes the title and observed effort over SSE without replaying unchanged runtime updates', () => {
+    const ds = makeDs({ activeModel: 'test-model', activeReasoningEffort: 'medium' });
+    const events = collectEvents();
+    publishSessionRuntimePreview(ds);
+    publishSessionRuntimePreview(ds);
+    ds.activeReasoningEffort = 'high';
+    publishSessionRuntimePreview(ds);
+    Object.assign(ds.session, { cliId: 'codex', cliSessionId: 'now', cliTitleNativeSessionId: 'now', cliAutoTitle: '网关排障' });
+    publishSessionCliTitlePreview(ds);
+    ds.session.cliSessionId = 'new';
+    ds.session.dashboardTaskSinceMs = Date.now();
+    publishSessionCliTitlePreview(ds);
+    ds.workerGeneration = 2;
+    publishSessionRuntimePreview(ds);
+    ds.session.status = 'closed';
+    ds.activeReasoningEffort = 'low';
+    publishSessionRuntimePreview(ds);
+    expect(events.map(event => event.body)).toMatchObject([
+      { patch: { previewRuntime: { reasoningEffort: 'medium' } } },
+      { patch: { previewRuntime: { reasoningEffort: 'high' } } },
+      { patch: { previewCliTitle: '网关排障' } },
+      { patch: { previewCliTitle: null, previewTaskSince: ds.session.dashboardTaskSinceMs, previewTaskTitle: null } },
+      { patch: { previewRuntime: { reasoningEffort: 'high' } } },
+    ]);
+  });
+
+  it('takes launch model and effort from a single source even when one field is absent', () => {
+    const ds = makeDs({ initConfig: { reasoningEffort: 'high' } as DaemonSession['initConfig'] });
+    Object.assign(ds.session, { model: 'old-model', reasoningEffort: 'low', creationSource: 'other',
+      cliSessionId: 'now', cliTitleNativeSessionId: 'now', cliAutoTitle: '本周成本' });
+    const row = composeRowFromActive(ds);
+    expect(row.previewRuntime?.model).toBeUndefined();
+    expect(row.previewRuntime?.reasoningEffort).toBe('high');
+    expect(row.previewCliTitle).toBe('本周成本');
+    ds.initConfig = { model: 'new-model' } as DaemonSession['initConfig'];
+    expect(composeRowFromActive(ds).previewRuntime?.reasoningEffort).toBeUndefined();
+  });
+
+  it('keeps a meeting receiver from adopting the group title or a delivery summary', () => {
+    const ds = makeDs({});
+    Object.assign(ds.session, { title: '', creationSource: 'other', cliSessionId: 'now',
+      cliTitleNativeSessionId: 'now', cliAutoTitle: '群内自动标题',
+      vcMeetingReceiver: { listenerAppId: 'app', meetingId: 'meet', memberId: 'user', memberEpoch: 1 } });
+    const row = composeRowFromActive(ds);
+    expect(row.previewCliTitle).toBeNull();
+    expect(resolveSessionDisplayTitle({ ...row, title: '', lastMessageAt: 10,
+      lastTurn: { outcome: 'delivered', summary: '群内的最新回复', at: 11 } }, 'task', '会议群')).toBe('会议群');
+  });
+
+  it('projects current native titles and separates observed model/effort from saved settings', () => {
+    const ds = makeDs({ activeModel: 'live-model', activeReasoningEffort: 'high' });
+    Object.assign(ds.session, { cliId: 'codex', cliSessionId: 'now', cliTitleNativeSessionId: 'now',
+      cliAutoTitle: '[BotMux·Lark] 网关排障', model: 'saved-model', reasoningEffort: 'medium' });
+    const row = composeRowFromActive(ds);
+    expect(row.previewCliTitle).toBe('网关排障');
+    expect(row.title).toBe('t');
+    expect(row.previewRuntime).toMatchObject({ model: 'live-model', reasoningEffort: 'high' });
+    ds.activeReasoningEffort = undefined;
+    expect(composeRowFromActive(ds).previewRuntime?.reasoningEffort).toBeUndefined();
+    expect(composeRowFromPersistedActive(ds.session).previewRuntime).toMatchObject({ model: 'saved-model', reasoningEffort: 'medium' });
+    expect(composeRowFromClosed({ ...ds.session, status: 'closed' }).previewCliTitle).toBe('网关排障');
+    ds.session.cliSessionId = 'new';
+    expect(composeRowFromActive(ds).previewCliTitle).toBeFalsy();
+    ds.session.cliSessionId = 'now';
+    ds.session.nativeSessionTitleUserDefined = true;
+    expect(composeRowFromActive(ds).previewCliTitle).toBeFalsy();
+  });
+
   beforeEach(() => {
     collectEvents.off();
   });
@@ -84,6 +156,38 @@ describe('attention signals', () => {
     const quiet = composeRowFromActive(makeDs());
     expect(quiet.pendingRepo).toBe(false);
     expect(quiet.tuiPromptActive).toBe(false);
+  });
+
+  it('restored rows retain an in-flight blocker and its human-readable reason', () => {
+    const ds = makeDs();
+    ds.session.lastMessageAt = new Date(1000).toISOString();
+    ds.session.lastTurn = { turnId: 'old', outcome: 'delivered', at: 900, summary: '上一轮' };
+    ds.session.turnDeliveryBlocks = {
+      current: { at: 1100, messageId: 'om_block', reason: '缺生产库权限' },
+    };
+    const row = composeRowFromPersistedActive(ds.session);
+    expect(row.turnDeliveryBlocks).toEqual(ds.session.turnDeliveryBlocks);
+    expect(deriveSessionTaskStatus(row, 1200)).toEqual({
+      kind: 'needs_you', reason: 'attention', detail: '缺生产库权限', at: 1100,
+    });
+  });
+
+  it('exposes live queued input separately from parked-session queued state', () => {
+    const worker = {} as any;
+    const ds = makeDs({ worker, workerReady: true, cliReady: true, lastScreenStatus: 'idle' });
+    recordWorkerCliInputBacklog(worker, { pending: true });
+    try {
+      const row = composeRowFromActive(ds, { includeTokenUsage: false });
+      expect(row).toMatchObject({ status: 'idle', queued: false, inputPending: true });
+      expect(row.waiting).toMatchObject({ reason: 'cli_input' });
+
+      recordWorkerCliInputBacklog(worker, { pending: false });
+      const drained = composeRowFromActive(ds, { includeTokenUsage: false });
+      expect(drained.inputPending).toBeUndefined();
+      expect(drained.waiting).toBeNull();
+    } finally {
+      recordWorkerCliInputBacklog(worker, { pending: false });
+    }
   });
 
   it('composeRowFromActive exposes live background work for the kanban keep-on-board rule', () => {
@@ -264,6 +368,7 @@ describe('attention signals', () => {
           status: 'closed',
           closedAt: 2_000,
           tokenUsage: null,
+          previewTaskTitle: null,
           previewUserText: null,
           previewBotText: null,
           previewUserFullText: null,

@@ -1,9 +1,9 @@
 import { validateTriggerRequest } from '../src/services/trigger-types.js';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, waitForExplicitAskResult, type ExplicitAskReceipt } from '../src/core/explicit-ask-continuation.js';
+import { EXPLICIT_ASK_DEFAULT_APPLIED_NOTE, createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, readExplicitAskReceipt, waitForExplicitAskResult, type ExplicitAskReceipt } from '../src/core/explicit-ask-continuation.js';
 import { createManagedAskControl, managedAskOriginKey } from '../src/core/managed-ask-control.js';
 import { registerHostAsk, setCardDispatcher, setAskPersistStore, setCanTalkChecker,
   restorePersistedAsks, tryResolveAsk, getAskSnapshot, releaseExplicitAskHandoff, invalidateExplicitAsk,
@@ -51,6 +51,63 @@ function brokerFixture(dir: string) {
     restart: () => { _resetForTest(); wire(); restorePersistedAsks(Date.now(), 'app'); } };
 }
 describe('explicit Ask durable continuation', () => {
+  it('versions diff receipts at 2 so an older sweep cannot re-register the patch-less ask', async () => {
+    const fixture = setup();
+    const diffInput = {
+      ...input, requestId: 'diff-receipt',
+      questions: [{ ...input.questions[0]!, diff: '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n' }],
+    };
+    const manager = createExplicitAskContinuation(fixture.deps);
+    await manager.wait(diffInput);
+    await manager.wait(input);
+    const receipts = readdirSync(fixture.deps.dir)
+      .filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+      .map(name => JSON.parse(readFileSync(join(fixture.deps.dir, name), 'utf8')) as ExplicitAskReceipt);
+    const diffReceipt = receipts.find(r => r.input.requestId === 'diff-receipt');
+    const plainReceipt = receipts.find(r => r.input.requestId === 'request');
+    expect(diffReceipt?.version).toBe(2);
+    expect(plainReceipt?.version).toBe(1);
+    // The pre-diff sweep gate skips anything except version === 1: a v2 receipt
+    // never reaches wait()/re-register on a downgraded daemon.
+    expect(diffReceipt?.version !== 1).toBe(true);
+    // This build still reads both versions through the strict identity reader.
+    expect(readExplicitAskReceipt(fixture.deps.dir, diffInput)?.version).toBe(2);
+    expect(readExplicitAskReceipt(fixture.deps.dir, input)?.version).toBe(1);
+  });
+
+  it('versions shell receipts at 3 so an older sweep cannot re-register them without the body and default', async () => {
+    const fixture = setup();
+    const shellInput = { ...input, requestId: 'shell-receipt', bodyMarkdown: '正文', timeoutDefaultKey: 'yes' };
+    const diffShellInput = { ...shellInput, requestId: 'diff-shell-receipt',
+      questions: [{ ...input.questions[0]!, diff: '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n' }] };
+    const manager = createExplicitAskContinuation(fixture.deps);
+    await manager.wait(shellInput);
+    await manager.wait(diffShellInput);
+    await manager.wait(input);
+    const receipts = readdirSync(fixture.deps.dir)
+      .filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+      .map(name => JSON.parse(readFileSync(join(fixture.deps.dir, name), 'utf8')) as ExplicitAskReceipt);
+    expect(receipts.find(r => r.input.requestId === 'shell-receipt')?.version).toBe(3);
+    expect(receipts.find(r => r.input.requestId === 'diff-shell-receipt')?.version).toBe(3);
+    expect(receipts.find(r => r.input.requestId === 'request')?.version).toBe(1);
+    // The sweep and reader of the build before this change accept exactly versions 1 and 2.
+    const olderBuildReads = (version: number) => version === 1 || version === 2;
+    expect(receipts.filter(r => r.input.requestId !== 'request').some(r => olderBuildReads(r.version))).toBe(false);
+    // This build reads all of them back through the strict identity reader.
+    expect(readExplicitAskReceipt(fixture.deps.dir, shellInput)).toMatchObject({ version: 3, input: { bodyMarkdown: '正文', timeoutDefaultKey: 'yes' } });
+    expect(readExplicitAskReceipt(fixture.deps.dir, input)?.version).toBe(1);
+  });
+
+  it('a receipt version this build does not know is refused by the reader', async () => {
+    const fixture = setup();
+    const manager = createExplicitAskContinuation(fixture.deps);
+    await manager.wait(input);
+    const file = readdirSync(fixture.deps.dir).find(name => /^[a-f0-9]{64}\.json$/.test(name))!;
+    const receipt = JSON.parse(readFileSync(join(fixture.deps.dir, file), 'utf8'));
+    writeFileSync(join(fixture.deps.dir, file), JSON.stringify({ ...receipt, version: 4 }));
+    expect(() => readExplicitAskReceipt(fixture.deps.dir, input)).toThrow('Invalid explicit Ask receipt identity');
+  });
+
   it('recovers the first answer after strict retirement failure and a lost original caller', async () => {
     const fixture = setup();
     const store = createAskPersistStore(join(fixture.deps.dir, 'broker'));
@@ -757,7 +814,7 @@ describe('explicit Ask durable continuation', () => {
     expect(request.options!.allowChatMessages).toBe(chatType === 'group');
     expect(request.options!.steer).toBeUndefined();
     expect(request.instruction).toContain('solution revision');
-    expect(request.instruction).toContain('timeout or invalidation is not approval');
+    expect(request.instruction).toContain('timeout or invalidation is not human approval');
   });
 
   it('normal acknowledged result never dispatches; duplicate request returns same result', async () => {
@@ -958,5 +1015,198 @@ describe('explicit Ask durable continuation', () => {
     expect(tryResolveAsk({ askId: original.askId, nonce: original.nonce, selected: 'yes', by: 'human' })).toBe('accepted');
     expect(await restored.wait(input)).toEqual(answer);
     t.tick(); await restored.sweep(); expect(t.dispatch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('explicit Ask no-wait registration', () => {
+  function noWaitSetup() {
+    const t = setup();
+    let snapshot: { askId: string; cardMessageId?: string; result?: AskResult } | undefined;
+    const manager = createExplicitAskContinuation({
+      ...t.deps,
+      snapshot: () => snapshot,
+      sleep: async () => {},
+      cardAckPollMs: 1,
+      cardAckDeadlineMs: 1000,
+    });
+    return { ...t, manager, setSnapshot: (value: typeof snapshot) => { snapshot = value; } };
+  }
+
+  it('returns pending only after the card is delivered, with the receipt already on disk', async () => {
+    const t = noWaitSetup();
+    t.register.mockImplementation(() => new Promise<AskResult>(() => {}));
+    let polls = 0;
+    const manager = createExplicitAskContinuation({
+      ...t.deps,
+      snapshot: () => {
+        polls += 1;
+        return polls < 3 ? { askId: 'ask-1' } : { askId: 'ask-1', cardMessageId: 'om_card' };
+      },
+      sleep: async () => {},
+      cardAckPollMs: 1,
+      cardAckDeadlineMs: 1000,
+    });
+    const pending = await manager.registerPending(input);
+    expect(pending).toEqual({ status: 'pending', requestId: 'request', askId: 'ask-1', cardMessageId: 'om_card' });
+    expect(t.register).toHaveBeenCalledTimes(1);
+    const receipts = readdirSync(t.deps.dir).filter(file => /^[a-f0-9]{64}\.json$/.test(file));
+    expect(receipts).toHaveLength(1);
+    const receipt = JSON.parse(readFileSync(join(t.deps.dir, receipts[0]!), 'utf8')) as ExplicitAskReceipt;
+    expect(receipt.input.requestId).toBe('request');
+    expect(receipt.result).toBeUndefined();
+  });
+
+  it('does not wait for the human answer', async () => {
+    const t = noWaitSetup();
+    t.setSnapshot({ askId: 'ask-1', cardMessageId: 'om_card' });
+    const pending = t.manager.registerPending(input);
+    await expect(pending).resolves.toMatchObject({ status: 'pending' });
+    expect(t.register).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a settled ask instead of pending when the result is already recorded', async () => {
+    const t = noWaitSetup();
+    t.setSnapshot({ askId: 'ask-1', cardMessageId: 'om_card', result: answer });
+    await expect(t.manager.registerPending(input)).resolves.toEqual({
+      status: 'settled', requestId: 'request', askId: 'ask-1', result: answer,
+    });
+  });
+
+  it('rejects when registration itself fails', async () => {
+    const t = noWaitSetup();
+    t.register.mockRejectedValue(new Error('broker down'));
+    await expect(t.manager.registerPending(input)).rejects.toThrow('broker down');
+  });
+
+  it('rejects when the card is never acknowledged within the deadline', async () => {
+    const t = noWaitSetup();
+    t.register.mockImplementation(() => new Promise<AskResult>(() => {}));
+    let clock = 0;
+    const manager = createExplicitAskContinuation({
+      ...t.deps,
+      now: () => clock,
+      snapshot: () => ({ askId: 'ask-1' }),
+      sleep: async (ms: number) => { clock += ms; },
+      cardAckPollMs: 100,
+      cardAckDeadlineMs: 300,
+    });
+    await expect(manager.registerPending(input)).rejects.toThrow(/card delivery/);
+  });
+
+  it('tears down a timed-out no-wait registration so a late answer never wakes the session', async () => {
+    const t = noWaitSetup();
+    let resolveRegister: (r: AskResult) => void = () => {};
+    t.register.mockImplementation(() => new Promise<AskResult>(resolve => { resolveRegister = resolve; }));
+    const invalidate = vi.fn();
+    let clock = 0;
+    const manager = createExplicitAskContinuation({
+      ...t.deps,
+      invalidate,
+      now: () => clock,
+      snapshot: () => ({ askId: 'ask-1' }),
+      sleep: async (ms: number) => { clock += ms; },
+      cardAckPollMs: 100,
+      cardAckDeadlineMs: 300,
+    });
+    await expect(manager.registerPending(input)).rejects.toThrow(/card delivery/);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    // The card delivery lands late and the human answers after the caller
+    // already received the failure.
+    resolveRegister(answer);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    clock += 10_000;
+    await manager.sweep();
+    expect(t.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('fails open to recovery when deadline invalidation cannot be confirmed', async () => {
+    const t = noWaitSetup();
+    let resolveRegister: (r: AskResult) => void = () => {};
+    t.register.mockImplementation(() => new Promise<AskResult>(resolve => { resolveRegister = resolve; }));
+    const invalidate = vi.fn(() => { throw new Error('injected settlement write failure'); });
+    let clock = 0;
+    const manager = createExplicitAskContinuation({
+      ...t.deps,
+      invalidate,
+      now: () => clock,
+      snapshot: () => ({ askId: 'ask-1' }),
+      sleep: async (ms: number) => { clock += ms; },
+      cardAckPollMs: 100,
+      cardAckDeadlineMs: 300,
+    });
+    await expect(manager.registerPending(input)).rejects.toThrow(/card delivery/);
+    // Invalidation did not durably settle the broker ask; a late answer must
+    // still be delivered by the sweep rather than silently swallowed.
+    resolveRegister(answer);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    clock += 10_000;
+    await manager.sweep();
+    expect(t.dispatch).toHaveBeenCalledTimes(1);
+    expect(t.dispatch.mock.calls[0]![0].result).toEqual(answer);
+  });
+
+  it('a no-wait ask still wakes the session through the normal sweep after an answer', async () => {
+    const t = noWaitSetup();
+    t.setSnapshot({ askId: 'ask-1', cardMessageId: 'om_card' });
+    await t.manager.registerPending(input);
+    t.tick();
+    const rebooted = createExplicitAskContinuation(t.deps);
+    await rebooted.sweep();
+    expect(t.dispatch).toHaveBeenCalledTimes(1);
+    expect(t.dispatch.mock.calls[0]![0].result).toEqual(answer);
+  });
+
+  describe('--timeout-default', () => {
+    const shellInput = { ...input, requestId: 'default-1', timeoutMs: 60, timeoutDefaultKey: 'yes', layout: 'row' as const,
+      title: '[待确认] revision 4', questions: [{ ...input.questions[0]!, allowCustom: false }] };
+    const defaulted: AskResult = { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true, defaultApplied: true, answers: [['yes']] };
+
+    /** Real broker behind the continuation: the card is delivered, then nobody answers. */
+    function brokerNoWait() {
+      const t = setup();
+      setCanTalkChecker(() => true);
+      setCardDispatcher({ send: async () => ({ messageId: 'om_card' }) });
+      const manager = createExplicitAskContinuation({ ...t.deps, register: registerHostAsk, snapshot: explicitAskSnapshot,
+        releaseHandoff: releaseExplicitAskHandoff, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), cardAckPollMs: 1 });
+      return { ...t, manager };
+    }
+
+    it('a no-wait Ask that defaults on timeout wakes the session once, with defaultApplied and the not-chosen note', async () => {
+      const t = brokerNoWait();
+      expect(await t.manager.registerPending(shellInput)).toMatchObject({ status: 'pending', cardMessageId: 'om_card' });
+      await vi.waitFor(() => expect(readExplicitAskReceipt(t.deps.dir, shellInput)?.result).toEqual(defaulted));
+      t.tick();
+      await t.manager.sweep();
+      expect(t.dispatch).toHaveBeenCalledTimes(1);
+      const [receipt, key] = t.dispatch.mock.calls[0]! as unknown as [ExplicitAskReceipt, string];
+      const request = explicitAskRecoveryRequest(receipt, key, 'group');
+      expect((request.envelope.payload as { result: AskResult }).result).toEqual(defaulted);
+      expect(request.instruction).toContain(EXPLICIT_ASK_DEFAULT_APPLIED_NOTE);
+      expect(request.instruction).toContain('not chosen by the person');
+      t.tick();
+      await t.manager.sweep();
+      expect(t.dispatch).toHaveBeenCalledTimes(1);
+    });
+
+    it('a plain timeout keeps the old recovery instruction', () => {
+      const timeout: AskResult = { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true };
+      expect(explicitAskRecoveryRequest({ version: 1, input, result: timeout }, 'k', 'group').instruction)
+        .not.toContain(EXPLICIT_ASK_DEFAULT_APPLIED_NOTE);
+    });
+
+    it('a reconnect with the same arguments gets the recorded default and acknowledging stops the sweep; changed arguments conflict', async () => {
+      const t = setup();
+      t.register.mockResolvedValue(defaulted as typeof answer);
+      await t.manager.wait(shellInput);
+      expect(await t.manager.wait(shellInput)).toEqual(defaulted);
+      expect(t.register).toHaveBeenCalledTimes(1);
+      expect(t.manager.acknowledge(shellInput)).toEqual(defaulted);
+      t.tick();
+      await t.manager.sweep();
+      expect(t.dispatch).not.toHaveBeenCalled();
+      for (const changed of [{ title: '[待确认] revision 5' }, { timeoutDefaultKey: 'no' }, { layout: undefined }, { bodyMarkdown: '正文' }]) {
+        await expect(t.manager.wait({ ...shellInput, ...changed })).rejects.toThrow('identity conflict');
+      }
+    });
   });
 });

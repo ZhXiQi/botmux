@@ -7,11 +7,12 @@ import { wrapBracketedPaste } from './tui-input.js';
 import { detectModelsViaExec, parseDebugModelsJson } from './model-catalog-json.js';
 import { cocoCacheRoot } from '../../services/coco-paths.js';
 import { cocoEventsPathForSession, cocoResumeSessionId, drainCocoEvents, findCocoSessionByPid } from '../../services/coco-transcript.js';
-import { traeCliStatePath, traeConfigPath, traeHistoryPath, traeInstallationIdPath } from '../../services/traex-paths.js';
-import { traexHistoryMatchDelta } from '../../services/traex-transcript.js';
+import { traeCliStatePath, traeConfigPath, traeHistoryPath, traeInstallationIdPath, traeSandboxPluginsPath } from '../../services/traex-paths.js';
+import { createTraexHistoryDeltaCursor } from '../../services/traex-transcript.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { installCocoAskPlugin } from '../coco-ask-plugin.js';
 import { traeMigrationDoneMarkers } from './traex.js';
+import { codexCwdTrustOverrideArgs } from './codex-family-trust.js';
 import type { CliAdapter, CliModelDetectionOptions, PtyHandle, StructuredBridgeSpec } from './types.js';
 
 /** Legacy global submit log — CoCo / traecli <0.201.5 appends one JSON line
@@ -160,20 +161,27 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
     // The Trae half follows TRAE_HOME (resolved at read time, like traex);
     // ~/.cache/coco is CoCo's own fixed location.
     get authPaths(): string[] { return [traeCliStatePath(), '~/.cache/coco']; },
-    // CoCo reads the same Gateway entry without widening shared config writes.
+    // CoCo runs the same traecli binary and reads the same Gateway entry and
+    // 0.210+ plugin cache. Expose both plus migration markers READ-ONLY; the
+    // cache uses the identity-pinned channel below, never writable files or
+    // widened shared plugins/hooks/skills authPaths.
     sandboxReadonlyPaths: env => [traeConfigPath(env), ...traeMigrationDoneMarkers(env)],
+    sandboxPinnedReadonlyPath: env => traeSandboxPluginsPath(env),
     // The embedded app server opens <TRAE_HOME>/installation_id read-write on every
     // start and aborts on EROFS (e.g. when the TRAE root sits under a read-only
     // bind such as a relocated /opt -> /data00 baseline). Only that one file.
     sandboxWritableFiles: env => [traeInstallationIdPath(env)],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
-    buildArgs({ sessionId, resume, resumeSessionId, model, disableCliBypass, hideRateLimitModelNudge }) {
+    buildArgs({ sessionId, resume, resumeSessionId, workingDir, model, disableCliBypass, hideRateLimitModelNudge }) {
       const args: string[] = [];
       if (resume) {
         args.push('--resume', cocoResumeSessionId(sessionId, resumeSessionId));
       } else {
         args.push('--session-id', sessionId);
+        // The backend spawns CoCo in workingDir, so no extra -C is needed.
+        // Native resume reuses the existing thread's trust decision instead.
+        args.push(...codexCwdTrustOverrideArgs(workingDir, { configPath: traeConfigPath() }));
       }
       if (!disableCliBypass) args.push('--yolo');
       // CoCo on traecli shares the low-quota picker; use its long config flag.
@@ -241,15 +249,19 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
       // whichever records it. The legacy ~/.cache/coco/history.jsonl uses
       // mode+content PREFIX matching (historyDeltaContains); the new
       // $TRAE_HOME/cli/history.jsonl uses Codex-shaped {session_id,ts,text}
-      // EXACT matching (traexHistoryMatchDelta, shared with the traex adapter).
-      // Paths are resolved per submit so a TRAE_HOME set after process start
-      // is honored. Retry Enter up to 3 times, then return
+      // EXACT matching (createTraexHistoryDeltaCursor, shared with the traex
+      // adapter). Paths are resolved per submit so a TRAE_HOME set after
+      // process start is honored. Retry Enter up to 3 times, then return
       // {submitted:false, recheck} for the worker's deferred recheck + Lark
       // warning path.
       const legacyHistoryPath = join(cocoCacheRoot(), 'history.jsonl');
       const traeHistory = traeHistoryPath();
       const baseByteLegacy = currentFileSize(legacyHistoryPath);
       const baseByteTrae = currentFileSize(traeHistory);
+      // One incremental cursor for the in-band loop and the worker's deferred
+      // 20s rechecks: each poll reads only newly appended bytes instead of
+      // rescanning the whole post-baseByte delta (#3583).
+      const traeHistoryCursor = createTraexHistoryDeltaCursor(traeHistory, baseByteTrae);
 
       // Submit confirmation is ownership-INDEPENDENT: any full-content match
       // in either global submit log proves the Enter committed (mirrors the
@@ -257,7 +269,7 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
       // pid must never suppress the confirmation).
       const submitConfirmed = (): boolean =>
         historyDeltaContains(legacyHistoryPath, baseByteLegacy, content)
-        || traexHistoryMatchDelta(traeHistory, baseByteTrae, content).found;
+        || traeHistoryCursor.match(content).found;
 
       try {
         if (pty.pasteText) {

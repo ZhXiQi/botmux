@@ -76,7 +76,7 @@ export function scrubWorkflowWorkerEnv(env: NodeJS.ProcessEnv): void {
  * gateway's managed-core launcher starts (core/runtime-mode.ts decides from it).
  *
  * The service's workers inherit the family, and on the PTY backend so do its
- * CLI sessions — except the bot profile and the native gateway mark, which stop
+ * CLI sessions — except the bot profile and the native gateway flags, which stop
  * at the CLI boundary (REDACTED_CHILD_ENV_KEYS). A `botmux start/restart` typed
  * in such a session must not hand it to the fleet: every supervised daemon would
  * boot the core's fake apiOnly bot instead of its own Feishu bot (see
@@ -86,6 +86,7 @@ export const CORE_ONLY_SERVICE_ENV_KEYS = [
   'BOTMUX_CORE_ONLY',
   'BOTMUX_CORE_ONLY_DATA_DIR',
   'BOTMUX_NATIVE_GATEWAY_CORE',
+  'BOTMUX_NATIVE_GATEWAY_MERGED_TURNS',
   'BOTMUX_CORE_BOT_CONFIG',
   'BOTMUX_API_ONLY_BOT',
   'BOTMUX_API_PORT',
@@ -312,6 +313,28 @@ export function stripDashboardH5Env(env: NodeJS.ProcessEnv): void {
 }
 
 /**
+ * Dashboard-only cross-replica peer forwarding env family (`BOTMUX_PEER_FORWARD_*`).
+ * Holding `BOTMUX_PEER_FORWARD_SECRET` allows signing internal `POST /__peer/trigger`
+ * requests (including `allowOwnerActor: true`), so it MUST remain strictly
+ * Dashboard-only — loaded via `dashboard-env.ts` and stripped from every child
+ * process, daemon, supervisor, detached restart, and tmux pane wrapper.
+ */
+export const PEER_FORWARD_ENV_PREFIX = 'BOTMUX_PEER_FORWARD_';
+
+export const PEER_FORWARD_ENV_KEYS = [
+  'BOTMUX_PEER_FORWARD_SECRET',
+  'BOTMUX_PEER_FORWARD_HOST',
+  'BOTMUX_PEER_FORWARD_PORT',
+] as const;
+
+export function stripPeerForwardEnv(env: NodeJS.ProcessEnv): void {
+  for (const key of PEER_FORWARD_ENV_KEYS) delete env[key];
+  for (const key of Object.keys(env)) {
+    if (key.startsWith(PEER_FORWARD_ENV_PREFIX)) delete env[key];
+  }
+}
+
+/**
  * Terminal/interactivity fingerprints of whichever process invoked a pm2
  * mutation. pm2 persists the caller's env into every managed app (and into
  * dump.pm2 for resurrect), so a `botmux restart` issued from an agent's
@@ -401,6 +424,7 @@ export const REDACTED_CHILD_ENV_KEYS = [
   // from inside one of its CLI sessions (`botmux serve --api-only`) is a bare
   // core, with no gateway polling its asks.
   'BOTMUX_NATIVE_GATEWAY_CORE',
+  'BOTMUX_NATIVE_GATEWAY_MERGED_TURNS',
   'LARK_APP_ID',
   'LARK_APP_SECRET',
   'GITHUB_TOKEN',
@@ -426,6 +450,7 @@ export const REDACTED_CHILD_ENV_KEYS = [
   // the pane inherits the tmux SERVER's global env, which the client env cannot
   // override.
   ...DASHBOARD_H5_ENV_KEYS,
+  ...PEER_FORWARD_ENV_KEYS,
   ...CLAUDE_SESSION_MARKER_ENV_KEYS,
   // Parent-tmux client vars: when the daemon itself was started inside a tmux
   // session, process.env carries TMUX (server socket path) + TMUX_PANE. Leaking
@@ -500,6 +525,14 @@ export const REDACTED_CHILD_ENV_KEYS = [
  * hooks and drains transcripts under it — see services/grok-paths.ts), so
  * scrubbing it on any single side would split-brain that documented
  * configuration channel.
+ *
+ * QODER_CONFIG_DIR is likewise ABSENT from the unconditional list: Qoder's
+ * adapter/session/usage layers all honor an operator-supplied ambient root
+ * (daemon environment / trusted .env / per-bot env) for non-isolated
+ * sessions, and the read-isolation path pins the per-bot `<BOT_HOME>/qoder`
+ * itself. Like ATOMCODE_HOME, only a value that already points at a
+ * botmux-managed per-bot qoder root is scrubbed (see
+ * isManagedBotHomeQoderPath), so an operator ambient root is preserved.
  */
 export const SESSION_CLI_HOME_ENV_KEYS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME'] as const;
 
@@ -521,6 +554,20 @@ export function applySessionOwnerEnv(
   }
   delete env.BOTMUX_OWNER_OPEN_ID;
   delete env.__OWNER_OPEN_ID;
+}
+
+export function applyOncallTraceDirEnv(env: NodeJS.ProcessEnv, traceDir: string | undefined): void {
+  if (traceDir) env.BOTMUX_ONCALL_TRACE_DIR = traceDir;
+  else delete env.BOTMUX_ONCALL_TRACE_DIR;
+}
+
+/** Host-owned locator used by login-shell PATH restoration. A bot or trigger
+ * override must never select a different capture directory. */
+export const ONCALL_BYTEDCLI_TRACE_BIN_ENV = 'BOTMUX_ONCALL_BYTEDCLI_TRACE_BIN';
+
+export function applyOncallBytedcliTraceBinEnv(env: NodeJS.ProcessEnv, traceBinDir?: string): void {
+  if (traceBinDir) env[ONCALL_BYTEDCLI_TRACE_BIN_ENV] = traceBinDir;
+  else delete env[ONCALL_BYTEDCLI_TRACE_BIN_ENV];
 }
 
 /** Delete inherited session-level CLI data-root pointers from `env` in place
@@ -602,6 +649,30 @@ export function isManagedBotHomeAtomcodePath(
   sessionDataDir?: string,
   home?: string,
 ): boolean {
+  return isManagedBotHomeCliDataPath(value, 'atomcode', sessionDataDir, home);
+}
+
+/**
+ * Same exact-root predicate for the per-bot Qoder isolation root:
+ *   `<botsRoot>/<appId>/qoder`
+ *   `<botsRoot>/<appId>/users/<openId>/qoder`
+ * Operator-supplied ambient QODER_CONFIG_DIR values (daemon env / trusted .env
+ * / per-bot env pointing at an arbitrary root) do not match and are preserved.
+ */
+export function isManagedBotHomeQoderPath(
+  value: string | undefined,
+  sessionDataDir?: string,
+  home?: string,
+): boolean {
+  return isManagedBotHomeCliDataPath(value, 'qoder', sessionDataDir, home);
+}
+
+function isManagedBotHomeCliDataPath(
+  value: string | undefined,
+  cliSubdir: string,
+  sessionDataDir?: string,
+  home?: string,
+): boolean {
   if (!value) return false;
   const trimmedValue = value.trim();
   if (!trimmedValue) return false;
@@ -626,11 +697,11 @@ export function isManagedBotHomeAtomcodePath(
       const parts = rel.split(sep).filter(Boolean);
       const exactRoot =
         (parts.length === 2
-          && parts[1] === 'atomcode'
+          && parts[1] === cliSubdir
           && isSafeRootSegment(parts[0]!))
         || (parts.length === 4
           && parts[1] === 'users'
-          && parts[3] === 'atomcode'
+          && parts[3] === cliSubdir
           && isSafeRootSegment(parts[0]!)
           && isSafeRootSegment(parts[2]!));
       if (exactRoot) return true;
@@ -643,6 +714,12 @@ export function scrubSessionCliHomeEnv(env: NodeJS.ProcessEnv): void {
   for (const key of SESSION_CLI_HOME_ENV_KEYS) delete env[key];
   if (isManagedBotHomeAtomcodePath(env.ATOMCODE_HOME, env.SESSION_DATA_DIR, env.HOME)) {
     delete env.ATOMCODE_HOME;
+  }
+  // Qoder keeps its operator ambient QODER_CONFIG_DIR for non-isolated
+  // sessions; only a stale value pointing at another bot's managed qoder root
+  // is removed (same cross-bot boundary as AtomCode).
+  if (isManagedBotHomeQoderPath(env.QODER_CONFIG_DIR, env.SESSION_DATA_DIR, env.HOME)) {
+    delete env.QODER_CONFIG_DIR;
   }
 }
 
@@ -666,19 +743,13 @@ export function scrubSessionCliHomeEnv(env: NodeJS.ProcessEnv): void {
  * REDACTED_CHILD_ENV_KEYS so a server botmux bootstraps can never seed them
  * into its global env either.
  */
-export {
-  TRAEX_OCCUPANT_ID_ENV_KEY,
-  TRAEX_DOMAIN_KEY_ENV_KEY,
-  TRAEX_SNAPSHOT_DIR_ENV_KEY,
-} from './traex-runtime-env.js';
-
 export const BOTMUX_INJECTED_ENV_KEYS = [
   '__OWNER_OPEN_ID',
   'BOTMUX',
-  'BOTMUX_TRAEX_OCCUPANT_ID',
-  'BOTMUX_TRAEX_DOMAIN_KEY',
-  'BOTMUX_TRAEX_SNAPSHOT_DIR',
-  'TRAEX_CODE_MODE_HOST_PATH',
+  // Application-scoped notification policy for isolated automation instances;
+  // carry both through strict workers/panes and scrub stale values on reuse.
+  'BOTMUX_LARK_MENTION_POLICY',
+  'BOTMUX_LARK_MENTION_APP_ID',
   // Trusted runtime wrapper root, refreshed by the worker after env scrubbing.
   'BOTMUX_WRAPPER_BIN',
   // Per-launch Aiden Codex shim configuration. Forward only into the owning
@@ -704,6 +775,8 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'BOTMUX_SESSION_ID',
   'BOTMUX_SESSION_SCOPE',
   'BOTMUX_CHAT_ID',
+  'BOTMUX_ONCALL_TRACE_DIR',
+  ONCALL_BYTEDCLI_TRACE_BIN_ENV,
   // Per-launch runtime binding the worker opened for THIS CLI process (spawnCli
   // → WorkerSessionEventScope.beginRuntime). Session-scoped hooks carry it back
   // so the daemon can prove which runtime is signalling: without it
@@ -723,6 +796,12 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'BOTMUX_MCP_GATEWAY_SOCKET',
   'BOTMUX_MCP_GATEWAY_REQUIRED',
   'BOTMUX_MCP_GATEWAY_INSTALL_ENTRY',
+  // AtomCode ACP dynamic MCP server config: normalized JSON that may carry HTTP
+  // Bearer headers. The worker synthesizes it per launch into childEnv and the
+  // atomcode runner consumes it; tmux/zellij/zmx panes only receive keys on
+  // this transport list, so it must ride the same per-pane channel as the MCP
+  // socket capability (PTY inherits childEnv wholesale).
+  'BOTMUX_ATOMCODE_MCP_SERVERS_JSON',
   // Public per-session plugin action selectors. This lets isolated and remote
   // CLIs validate interactive cards without reading host-only plugin files.
   'BOTMUX_PLUGIN_CARD_ACTION_CAPABILITIES',
@@ -766,6 +845,14 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // Being on this list also means tmuxEnv()/scrubTmuxServerGlobalEnv() strip them
   // when unset — so a stale value cannot leak into a NON-sandboxed pane.
   'BOTMUX_READ_ISOLATION',
+  // Current hosted/direct transport verdict; tmux/zellij must not drop it.
+  'BOTMUX_LARK_HOSTED',
+  // Optional non-secret loopback port range consumed by lark-tool-runner. This
+  // exact key is also the sole BOTMUX_* per-bot env exception (per-bot-env.ts):
+  // it carries no identity or routing authority and is strictly parsed before
+  // either listener starts. Listing it here delivers both daemon env and the
+  // bot overlay through tmux/zellij and removes stale shared-server values.
+  'BOTMUX_LARK_TOOL_PROXY_PORTS',
   'BOTMUX_API_ONLY',
   // Per-bot display preference for Context / Token usage
   // ('streaming' | 'footer' | 'off') and 5h/7d quota visibility ('true' | 'false').
@@ -773,6 +860,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // when bots.json is unreadable.
   'BOTMUX_USAGE_DISPLAY',
   'BOTMUX_SHOW_USAGE_QUOTA',
+  'BOTMUX_COST_DISPLAY',
+  // Host-resolved pricing overrides (custom usdCny / model prices) as JSON, so
+  // sandboxed offline sends render the same amount as the host card.
+  'BOTMUX_CARD_PRICING',
   'BOTMUX_REPLY_FOOTER',
   // Per-bot local-address policy snapshot for a sandboxed `botmux send`.
   'BOTMUX_HIDE_LOCAL_ADDRESSES',
@@ -784,6 +875,11 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // `botmux send` consume this same session value; it must never enter a
   // co-tenant tmux server's ambient environment.
   'BOTMUX_REPLY_STYLE',
+  // Compiled Wiki read-only root & L1 index path (worker-injected per session
+  // when compiledWiki is configured and promptInjection !== 'none'; unset when
+  // absent or zero-injection so stale values never leak across panes).
+  'BOTMUX_WIKI_ROOT',
+  'BOTMUX_WIKI_INDEX',
   // Pi deferred long-first-prompt extension reads one exact per-session file.
   'BOTMUX_PI_INITIAL_PROMPT_FILE',
   // The Pi extension consumes this default only when a resume opens a new conversation.
@@ -832,6 +928,14 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // Structured end-of-turn idle report command, injected per session for
   // adapters that opt in (dsh-tui). Not a credential and not fatal when absent.
   'BOTMUX_TURN_IDLE_COMMAND',
+  // Per-Pi-process native session_start proof nonce: injected past config env,
+  // scrubbed for every other CLI and at each session boundary. A stale copy
+  // would let another pane's startup proof release this spawn's first prompt.
+  'BOTMUX_PI_SUBMIT_READY_NONCE',
+  // Per-Pi-process active-session state file path written on `session_start`
+  // (startup, /new, /resume, /fork, /clone, /import) so the worker follows
+  // in-process transcript rotations cleanly across backends and sandboxes.
+  'BOTMUX_PI_SESSION_STATE_FILE',
   // Per-session computed shell command string: the user's own statusLine
   // command that `botmux statusline` chains to after persisting the snapshot.
   // Not a credential — it is what the user already put in their settings.json.
@@ -852,6 +956,7 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // every governed call silently resolves the real tool and runs as the machine
   // account.
   'BOTMUX_IDENTITY_BIN',
+  'BOTMUX_IDENTITY_ORIG_SHELL',
   'BOTMUX_WRAPPER_BIN',
   'BOTMUX_LARK_TOOL_BINDING',
   'ZDOTDIR',
@@ -888,6 +993,11 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // Kimi Code: emit OSC 7501 turn state inside a tmux pane (it skips the
   // support probe there). Set by the kimi adapter's spawnEnv.
   'PI_PROGRAM_STATUS',
+  // Antigravity capability hint for the public-progress-to-card path. Set by
+  // the worker's spawnEnv only when the card feature is live; without this
+  // entry the default tmux/zellij backend drops it and the hint never reaches
+  // the pane. Non-secret and per-spawn, so it needs no turn-marker entry.
+  'BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED',
 ] as const;
 
 /**
@@ -917,13 +1027,12 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
 export const SESSION_TURN_MARKER_ENV_KEYS = [
   // "Runs inside botmux" pane marker; pane wrapper injects it per session.
   'BOTMUX',
-  'BOTMUX_TRAEX_OCCUPANT_ID',
-  'BOTMUX_TRAEX_DOMAIN_KEY',
-  'TRAEX_CODE_MODE_HOST_PATH',
   // Turn/session routing identity (worker-injected per pane/turn).
   'BOTMUX_SESSION_ID',
   'BOTMUX_CHAT_ID',
   'BOTMUX_CHAT_TYPE',
+  'BOTMUX_ONCALL_TRACE_DIR',
+  ONCALL_BYTEDCLI_TRACE_BIN_ENV,
   'BOTMUX_ROOT_MESSAGE_ID',
   'BOTMUX_TURN_ID',
   'BOTMUX_DISPATCH_ATTEMPT',
@@ -952,6 +1061,7 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // Per-session read-isolation / apiOnly / sandbox verdicts (worker-owned).
   'BOTMUX_READ_ISOLATION',
   'BOTMUX_READ_ISOLATED',
+  'BOTMUX_LARK_HOSTED',
   'BOTMUX_API_ONLY',
   'IS_SANDBOX',
   // Per-session display footer resolved from bots.json (never env-configured).
@@ -960,6 +1070,10 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // env is never a config input for them.
   'BOTMUX_USAGE_DISPLAY',
   'BOTMUX_SHOW_USAGE_QUOTA',
+  'BOTMUX_COST_DISPLAY',
+  // Host-resolved pricing overrides (custom usdCny / model prices) as JSON, so
+  // sandboxed offline sends render the same amount as the host card.
+  'BOTMUX_CARD_PRICING',
   'BOTMUX_REPLY_FOOTER',
   // Per-bot local-address policy, from the worker's init snapshot per session.
   'BOTMUX_HIDE_LOCAL_ADDRESSES',
@@ -968,6 +1082,9 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // Spawn-time normalized reply style; unset/scrub at every session boundary to
   // avoid cross-bot guide/card drift through a shared persistent backend.
   'BOTMUX_REPLY_STYLE',
+  // Compiled Wiki read-only root & L1 index path; resolved per session from bot/global config.
+  'BOTMUX_WIKI_ROOT',
+  'BOTMUX_WIKI_INDEX',
   // One-shot per-session artifacts and launch values.
   'BOTMUX_PI_INITIAL_PROMPT_FILE',
   'BOTMUX_PI_RESUME_FALLBACK_THINKING',
@@ -978,6 +1095,14 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // as BOTMUX_READY_COMMAND: a stale inherited copy would make a pane report
   // against another session's turn, so it is scrubbed at every boundary.
   'BOTMUX_TURN_IDLE_COMMAND',
+  // Per-Pi-process native session_start proof nonce: injected past config env,
+  // scrubbed for every other CLI and at each session boundary. A stale copy
+  // would let another pane's startup proof release this spawn's first prompt.
+  'BOTMUX_PI_SUBMIT_READY_NONCE',
+  // Per-Pi-process active-session state file path written on `session_start`
+  // (startup, /new, /resume, /fork, /clone, /import) so the worker follows
+  // in-process transcript rotations cleanly across backends and sandboxes.
+  'BOTMUX_PI_SESSION_STATE_FILE',
   // Shadowed user statusLine command, resolved per session from the spawn cwd
   // + user settings (worker.ts); an inherited copy points at another project.
   'BOTMUX_STATUSLINE_CHAIN',
@@ -1215,6 +1340,14 @@ export function scrubSessionTurnMarkerEnv(env: NodeJS.ProcessEnv): void {
   // so `botmux restart` from inside a bot session cannot poison the fleet.
   if (env.BOTMUX === '1' || env.BOTMUX_SESSION_ID) {
     delete env.ATOMCODE_HOME;
+    // Qoder has the same restart-from-a-pane boundary. This must happen BEFORE
+    // the trusted ~/.botmux/.env load: dotenv does not overwrite existing keys.
+    delete env.QODER_CONFIG_DIR;
+  }
+  const traceBin = env[ONCALL_BYTEDCLI_TRACE_BIN_ENV];
+  if (traceBin && env.PATH) {
+    env.PATH = env.PATH.split(process.platform === 'win32' ? ';' : ':')
+      .filter(part => part !== traceBin).join(process.platform === 'win32' ? ';' : ':');
   }
   for (const key of SESSION_TURN_MARKER_ENV_KEYS) delete env[key];
 }
@@ -1222,6 +1355,22 @@ export function scrubSessionTurnMarkerEnv(env: NodeJS.ProcessEnv): void {
 /** Session wrappers must never intercept the provider that provisions them. */
 export function isCliIdentityPath(value: string | undefined): boolean {
   return !!value && /(?:^|[\\/])cli-identity[\\/][^\\/]+\.bin(?:[\\/]|$)/.test(value);
+}
+
+/** The host shell behind an active per-session Bash shim, never another shim. */
+export function cliIdentityOriginalShell(env: NodeJS.ProcessEnv): string | undefined {
+  if (!isCliIdentityPath(env.SHELL)) return undefined;
+  const original = env.BOTMUX_IDENTITY_ORIG_SHELL?.trim();
+  return original && !isCliIdentityPath(original) ? original : undefined;
+}
+
+/** Add the real shell to sandbox exec grants only when its shim is active. */
+export function execEntriesWithCliIdentityShell(
+  entries: readonly string[],
+  env: NodeJS.ProcessEnv,
+): string[] {
+  const original = cliIdentityOriginalShell(env);
+  return original ? [...entries, original] : [...entries];
 }
 
 export function scrubCliIdentityEnv(env: NodeJS.ProcessEnv): void {
@@ -1242,6 +1391,11 @@ export function scrubCliIdentityEnv(env: NodeJS.ProcessEnv): void {
   }
   for (const key of ['ZDOTDIR', 'BASH_ENV', 'GIT_ASKPASS']) {
     if (managed(env[key])) delete env[key];
+  }
+  if (managed(env.SHELL)) {
+    const origShell = env.BOTMUX_IDENTITY_ORIG_SHELL?.trim();
+    if (origShell && !managed(origShell)) env.SHELL = origShell;
+    else delete env.SHELL;
   }
   for (const key of Object.keys(env)) {
     if (key.startsWith('BOTMUX_IDENTITY_')) delete env[key];
@@ -1290,6 +1444,16 @@ export const ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS = [
   'AGY_CLI_OSC7501_MESSAGES',
 ] as const;
 
+/**
+ * agy 1.5.30 unified OAuth file-storage force switch. Worker sets it per
+ * isolated Linux session when a file credential is staged; forwarded per pane
+ * (same boundary as the OSC keys) so it reaches tmux/tmux-pipe/zellij panes
+ * without seeding a shared tmux server global or deleting a user's own export.
+ */
+export const ANTIGRAVITY_FILE_TOKEN_TRANSPORT_ENV_KEYS = [
+  'AGY_CLI_FORCE_FILE_TOKEN_STORAGE',
+] as const;
+
 /** AtomCode data-root pointer. Excluded from BOTMUX_INJECTED_ENV_KEYS so
  *  scrubTmuxServerGlobalEnv() and PANE_ENV_UNSET_CLAUSE never delete a user's
  *  own tmux-server or rcfile ATOMCODE_HOME export. Stripped from the tmux
@@ -1297,6 +1461,20 @@ export const ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS = [
  *  shared server global, and forwarded per pane by buildBotmuxEnvAssignments
  *  when set on childEnv. */
 export const ATOMCODE_HOME_TRANSPORT_ENV_KEYS = ['ATOMCODE_HOME'] as const;
+
+/** Qoder data-root pointer. Same transport boundary as ATOMCODE_HOME: strip the
+ *  tmux CLIENT value so a per-bot isolated root cannot seed a shared server,
+ *  then forward the computed value per pane. Deliberately excluded from
+ *  BOTMUX_INJECTED_ENV_KEYS so user-owned server-global / rcfile values survive. */
+export const QODER_CONFIG_DIR_TRANSPORT_ENV_KEYS = ['QODER_CONFIG_DIR'] as const;
+
+/** Claude Code Advisor off for one session (the live-card choice, see
+ *  services/claude-advisor-session.ts). Same transport boundary as
+ *  QODER_CONFIG_DIR: kept out of a shared tmux server's global env (it would
+ *  switch Advisor off in every later pane) and forwarded per pane when the
+ *  worker set it. Excluded from BOTMUX_INJECTED_ENV_KEYS so a user's own
+ *  server-global or rcfile export is never deleted. */
+export const CLAUDE_ADVISOR_TRANSPORT_ENV_KEYS = ['CLAUDE_CODE_DISABLE_ADVISOR_TOOL'] as const;
 
 const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   ...BOTMUX_INJECTED_ENV_KEYS,
@@ -1318,9 +1496,15 @@ const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   // Keep botmux's per-pane Antigravity OSC 7501 settings out of a shared tmux
   // server's global env without scrubbing user-owned server or rcfile values.
   ...ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS,
+  // Same per-pane boundary for the agy 1.5.30 unified file-storage switch.
+  ...ANTIGRAVITY_FILE_TOKEN_TRANSPORT_ENV_KEYS,
   // Keep per-bot isolated ATOMCODE_HOME out of a shared tmux server's global
   // env without scrubbing user-owned server or rcfile values.
   ...ATOMCODE_HOME_TRANSPORT_ENV_KEYS,
+  // Qoder has the same operator-ambient contract as AtomCode.
+  ...QODER_CONFIG_DIR_TRANSPORT_ENV_KEYS,
+  // Per-session Advisor off: same contract as the data-root pointers above.
+  ...CLAUDE_ADVISOR_TRANSPORT_ENV_KEYS,
 ]);
 
 const TMUX_SERVER_GLOBAL_SCRUB_KEYS: ReadonlySet<string> = new Set([
@@ -1421,6 +1605,7 @@ export function redactChildEnv(
   // cannot break a supported configuration channel. Same implementation as the
   // daemon-boot / detached-restart strip so the two layers cannot drift.
   stripDashboardH5Env(env);
+  stripPeerForwardEnv(env);
   return env;
 }
 
@@ -1469,6 +1654,7 @@ export function scrubExternalMemberEnv(env: NodeJS.ProcessEnv): void {
   scrubClaudeSessionMarkerEnv(env);
   scrubWorkflowWorkerEnv(env);
   stripDashboardH5Env(env);
+  stripPeerForwardEnv(env);
   scrubInvokerTerminalEnv(env);
   scrubSessionTurnMarkerEnv(env);
   // String literal, not an import: this module is deliberately dependency-free

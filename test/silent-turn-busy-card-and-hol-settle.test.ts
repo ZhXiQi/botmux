@@ -53,7 +53,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   getCliDisplayName: vi.fn(() => 'Claude'),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn((larkAppId: string) => ({
     config: {
       larkAppId,
@@ -837,6 +837,8 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
       bridgeQueue: queue,
       journalBridgeTurnClear: (turnId: string, attempt?: number) => clearedJournals.push([turnId, attempt]),
       bridgeFingerprintScanLastMs: new Map(),
+      bridgeFingerprintLastFullScanMs: new Map(),
+      bridgeFingerprintLastAbstain: new Map(),
       dropQueuedTurnRecord: vi.fn(() => false),
       writeCliPidMarker: vi.fn(),
       lastInitConfig: { adoptMode: false, cliId: 'claude-code' },
@@ -1101,6 +1103,8 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
       bridgeQueue: queue,
       codexBridgeQueue: codexQueue,
       bridgeFingerprintScanLastMs: new Map(),
+      bridgeFingerprintLastFullScanMs: new Map(),
+      bridgeFingerprintLastAbstain: new Map(),
       journalBridgeTurnClear: vi.fn(),
       emitReadyCodexTurns: vi.fn(),
       send: (msg: any) => sent.push(msg),
@@ -1129,6 +1133,8 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
       bridgeJsonlPath: '/tmp/claude.jsonl',
       journalBridgeTurnClear: vi.fn(),
       bridgeFingerprintScanLastMs: new Map(),
+      bridgeFingerprintLastFullScanMs: new Map(),
+      bridgeFingerprintLastAbstain: new Map(),
       dropQueuedTurnRecord: vi.fn(() => false),
       writeCliPidMarker: vi.fn(),
       lastInitConfig: { adoptMode: false, cliId: 'claude-code' },
@@ -1201,6 +1207,8 @@ describe('Scenario B: head-of-line dropped turn & analogous drops settle accepte
       bridgeQueue: queue,
       BRIDGE_PENDING_TURN_TTL_MS: 120_000,
       bridgeFingerprintScanLastMs: new Map(),
+      bridgeFingerprintLastFullScanMs: new Map(),
+      bridgeFingerprintLastAbstain: new Map(),
       journalBridgeTurnClear: vi.fn(),
       drainSecondaryPaths: vi.fn(),
       bridgeProbeOpenSessionIds: vi.fn(),

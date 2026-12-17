@@ -1,4 +1,9 @@
 import { CODEX_REASONING_EFFORTS } from '../services/codex-reasoning-effort.js';
+import {
+  QODER_PERMISSION_MODES,
+  isQoderPermissionModeAllowed,
+  type QoderPermissionMode,
+} from '../services/qoder-permission-mode.js';
 import { isCodexServiceTier } from '../services/codex-service-tier.js';
 import { normalizeCodexBrowserConfig } from './codex-browser-config.js';
 import { normalizeNativeSubagentRuntimePolicy } from '../services/native-subagent-runtime-policy.js';
@@ -17,7 +22,7 @@ export const CORE_ONLY_BOT_PROFILE_KEYS = [
   'herdr', 'riff', 'mojo', 'remoteRunner', 'credentialsSourceDir',
   'cliRuntime', 'cliPathOverride', 'cliConfigDir', 'wrapperCli', 'cliLaunchMode',
   'launchShell', 'traexAutoModel', 'modelBackendVariant', 'turnTimeoutMs',
-  'dshProfile', 'dshRuntime', 'reasoningEffort', 'codexProfile', 'serviceTier',
+  'dshProfile', 'dshRuntime', 'qoderPermissionMode', 'reasoningEffort', 'codexProfile', 'serviceTier',
   'nativeSubagentRuntime', 'disableCliBypass', 'codexAppCleanInput',
   'goalStatusCard', 'codexCapacityRecovery', 'codexTransientRecovery', 'codexBrowser', 'codexRpcInput', 'codexAuthSync',
   'archiveCodex', 'sandbox', 'scratchStorage', 'scratchTmpfsSizeMb',
@@ -27,17 +32,17 @@ export const CORE_ONLY_BOT_PROFILE_KEYS = [
   'canTalkDaemonCommands', 'env', 'envUnset', 'envPolicy', 'skillInjection',
   'skills', 'plugins', 'pluginRuntime', 'promptCache', 'promptInjection',
   'envelopeInjection', 'senderTag', 'senderTagHideEmail', 'hideLocalAddresses',
-  'defaultWorkingDir', 'defaultWorkingDirAutoWorktree', 'lang',
+  'defaultWorkingDir', 'defaultWorkingDirAutoWorktree', 'defaultWorkingDirAutoWorktreeNotify', 'lang',
 ] as const;
 export type CoreOnlyBotProfile = Partial<Record<typeof CORE_ONLY_BOT_PROFILE_KEYS[number], unknown>>;
 const keys = new Set<string>(CORE_ONLY_BOT_PROFILE_KEYS);
-const booleans = new Set(['goalStatusCard','disableCliBypass','codexAppCleanInput','codexCapacityRecovery','codexTransientRecovery','codexRpcInput','archiveCodex','sandboxNetwork','readIsolation','senderTag','senderTagHideEmail','hideLocalAddresses','defaultWorkingDirAutoWorktree']);
+const booleans = new Set(['goalStatusCard','disableCliBypass','codexAppCleanInput','codexCapacityRecovery','codexTransientRecovery','codexRpcInput','archiveCodex','sandboxNetwork','readIsolation','senderTag','senderTagHideEmail','hideLocalAddresses','defaultWorkingDirAutoWorktree','defaultWorkingDirAutoWorktreeNotify']);
 const strings = new Set(['credentialsSourceDir','cliPathOverride','cliConfigDir','wrapperCli','launchShell','dshProfile','codexProfile','defaultWorkingDir']);
 const arrays = new Set(['scratchDenyPaths','readDenyExtraPaths','startupCommands','customPassthroughCommands','disabledPassthroughCommands','canTalkDaemonCommands','plugins','envUnset']);
 const enums: Record<string, readonly unknown[]> = {
   sandbox:[true,false,'oncall','scratch','off'], scratchStorage:['disk','tmpfs'],
   cliLaunchMode:['forge-traex'], modelBackendVariant:['standard','max'],
-  dshRuntime:['official','tui'], reasoningEffort:CODEX_REASONING_EFFORTS,
+  dshRuntime:['official','tui'], qoderPermissionMode:QODER_PERMISSION_MODES, reasoningEffort:CODEX_REASONING_EFFORTS,
   codexAuthSync:['isolated','shared'],
   skillInjection:['global','prompt','off'], promptInjection:['default','none'],
   // Retired switch (Hook injection is always on): still accepted so a configuration
@@ -77,6 +82,10 @@ export function validateCoreOnlyBotProfile(raw: unknown): CoreOnlyBotProfile {
   if (input.traexAutoModel !== undefined && normalizeTraexAutoModelConfig(input.traexAutoModel).error) throw new Error('invalid_core_bot_profile');
   if (input.envPolicy !== undefined) normalizeEnvPolicy(input.envPolicy);
   if (input.promptCache !== undefined) normalizePromptCacheConfig(input.promptCache);
+  if (input.qoderPermissionMode !== undefined
+    && !isQoderPermissionModeAllowed(input.qoderPermissionMode as QoderPermissionMode, input.disableCliBypass === true)) {
+    throw new Error('invalid_core_bot_profile');
+  }
   if (input.sandboxPaths !== undefined) {
     const paths = input.sandboxPaths as Record<string,unknown>;
     if (Object.keys(paths).some(key => !['readWrite','readOnly','deny'].includes(key))

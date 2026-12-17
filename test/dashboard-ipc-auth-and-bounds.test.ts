@@ -446,7 +446,10 @@ describe('dispatch-tree IPC aperture', () => {
     expect(textVirtual.stderr).toMatch(/no Feishu transport|unavailable/);
     expect(() => JSON.parse(textVirtual.stderr)).toThrow();
 
-    writeFileSync(join(env.HOME!, '.botmux', 'bots.json'), JSON.stringify([
+    // The fixture pins BOTS_CONFIG to the registry the CLI must treat as the
+    // single authority (#5372: the apiOnly gate is BOTS_CONFIG-aware, so the
+    // verdict has to be written there rather than only to the HOME default).
+    writeFileSync(env.BOTS_CONFIG!, JSON.stringify([
       { larkAppId: APP_ID, larkAppSecret: '', cliId: 'codex', apiOnly: true },
     ]));
     const jsonApiOnly = await runCli(['dispatch', 'tree', '--json'], {
@@ -679,11 +682,11 @@ describe('requireBoundBot guard (unbound daemon)', () => {
     ['PUT', '/api/bot-grant-prefs'], ['PUT', '/api/bot-brand-label'], ['PUT', '/api/bot-reply-style'],
     ['PUT', '/api/bot-ask-option-layout'], ['PUT', '/api/bot-rename'], ['PUT', '/api/bot-avatar'],
     ['GET', '/api/bot-description'], ['PUT', '/api/bot-description'], ['PUT', '/api/bot-agent'],
-    ['POST', '/api/session-group-tag-auth'], ['GET', '/api/session-group-tag-status'], ['PUT', '/api/session-group-tag-config'],
+    ['POST', '/api/session-group-tag-auth'], ['POST', '/api/oauth-callback'], ['GET', '/api/session-group-tag-status'], ['PUT', '/api/session-group-tag-config'],
     ['GET', '/api/entry-agent-stats'], ['GET', '/api/feishu-mention-agent'], ['PUT', '/api/feishu-mention-agent'],
     ['PUT', '/api/session-group-naming-config'], ['GET', '/api/session-group-naming-config'], ['PUT', '/api/bot-env-policy'],
     ['PUT', '/api/bot-codex-auth-sync'], ['PUT', '/api/bot-trigger-user-auth'], ['GET', '/api/bot-trigger-user-auth-status'],
-    ['DELETE', '/api/bot-trigger-user-auth/users/:openId'], ['PUT', '/api/bot-session-owner-reminder'],
+    ['GET', '/api/bot-trigger-user-auth/users'], ['DELETE', '/api/bot-trigger-user-auth/users/:openId'], ['PUT', '/api/bot-session-owner-reminder'],
     ['PUT', '/api/bot-sandbox'], ['PUT', '/api/bot-sandbox-paths'], ['PUT', '/api/bot-read-isolation'],
     ['PUT', '/api/bot-backend-type'], ['PUT', '/api/bot-working-dir-mode'], ['POST', '/api/groups/create'],
     ['POST', '/api/groups/transfer-owner'],
@@ -695,6 +698,7 @@ describe('requireBoundBot guard (unbound daemon)', () => {
     ['PUT', '/api/chat-group-grant'], ['PUT', '/api/group-idle-close/:chatId'], ['PUT', '/api/group-serial-input/:chatId'],
     ['PUT', '/api/group-default-models/:chatId'], ['PUT', '/api/groups/:chatId/name'], ['PUT', '/api/groups/:chatId/feed-groups'],
     ['POST', '/api/groups/:chatId/messages'], ['GET', '/api/groups/:chatId/messages/:messageId'],
+    ['POST', '/api/groups/:chatId/dismiss'],
     ['POST', '/api/groups/:chatId/top-notice'], ['POST', '/api/groups/:chatId/share-link'],
     ['POST', '/api/message-listeners/:chatId/preview'], ['POST', '/api/message-listeners/:chatId/run-preview'],
     ['GET', '/api/message-listeners/:chatId/run-preview/:runId'], ['PUT', '/api/bot-quota-fallback'],

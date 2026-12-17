@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BOT_PROFILE_SHARED_PARTS,
   BotAgentSection,
+  CardBehaviorSection,
   LarkToolBindingSection,
   LocalAddressSection,
   OncallChatCounts,
@@ -29,6 +30,67 @@ afterEach(async () => {
   act(() => { ui.setLocale(originalLocale); });
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe('WorkingDirSection automatic worktree notices', () => {
+  it.each([undefined, true])('requires confirmation of a notice change while keeping ordinary directory saves compatible (%s)', async confirmedNotify => {
+    const request = vi.fn(async (_method: string, _url: string, body: any) => ({ ok: true, status: 200, body: {
+      ok: true, defaultWorkingDir: body.workingDir, defaultWorkingDirAutoWorktree: body.autoWorktree,
+      ...(confirmedNotify !== undefined ? { defaultWorkingDirAutoWorktreeNotify: confirmedNotify } : {}),
+    } }));
+    const patchBot = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+        bot: { larkAppId: 'app_old_daemon', defaultWorkingDir: '/repo', defaultWorkingDirAutoWorktree: true },
+        patchBot, putCardPref: vi.fn(), capabilities: { autoStart: false } as any,
+      })));
+    });
+    activeRenderers.push(renderer);
+    await act(async () => renderer.root.findByProps({ 'data-input': 'workingDir' }).props.onChange({ currentTarget: { value: '/other' } }));
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    expect(patchBot).toHaveBeenCalledWith('app_old_daemon', expect.objectContaining({ defaultWorkingDir: '/other' }));
+    patchBot.mockClear();
+    await act(async () => renderer.root.findByProps({ 'data-input': 'autoWorktreeNotify' }).props.onChange({ currentTarget: { checked: false } }));
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    expect(patchBot).not.toHaveBeenCalled();
+    const status = renderer.root.findAll(node => node.props.attr?.['data-status'] !== undefined)[0];
+    expect(status.props.status?.ok).not.toBe(true);
+    expect(status.props.status?.text).toBeTruthy();
+  });
+
+  it('saves worktree notices through the working-directory form and keeps the preference across visibility changes and refreshes', async () => {
+    const request = vi.fn(async (_method: string, _url: string, body: any) => ({ ok: true, status: 200, body: {
+      ok: true, defaultWorkingDir: body.workingDir, defaultWorkingDirAutoWorktree: body.autoWorktree,
+      defaultWorkingDirAutoWorktreeNotify: body.autoWorktreeNotify,
+    } }));
+    const patchBot = vi.fn();
+    const bot = { larkAppId: 'app_worktree', defaultWorkingDir: '/repo', defaultWorkingDirAutoWorktree: true };
+    const element = (value: typeof bot & { defaultWorkingDirAutoWorktreeNotify?: boolean }) => createElement(BotProfileRequestContext.Provider, { value: request as any },
+      createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, { bot: value, patchBot, putCardPref: vi.fn(), capabilities: { autoStart: false } as any }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(element(bot)); });
+    activeRenderers.push(renderer);
+    const notice = () => renderer.root.findByProps({ 'data-input': 'autoWorktreeNotify' });
+    const auto = () => renderer.root.findByProps({ 'data-input': 'autoWorktree' });
+    const row = () => renderer.root.findByProps({ 'data-wd-worktree-notify-row': true });
+    expect(notice().props.checked).toBe(true);
+    expect(row().props.hidden).toBe(false);
+    await act(async () => notice().props.onChange({ currentTarget: { checked: false } }));
+    await act(async () => auto().props.onChange({ currentTarget: { checked: false } }));
+    expect(row().props.hidden).toBe(true);
+    await act(async () => auto().props.onChange({ currentTarget: { checked: true } }));
+    expect(notice().props.checked).toBe(false);
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    expect(request).toHaveBeenCalledWith('PUT', '/api/bots/app_worktree/working-dir-mode', {
+      mode: 'default', workingDir: '/repo', autoWorktree: true, autoWorktreeNotify: false,
+    });
+    expect(patchBot).toHaveBeenCalledWith('app_worktree', expect.objectContaining({ defaultWorkingDirAutoWorktreeNotify: false }));
+    await act(async () => renderer.update(element({ ...bot, defaultWorkingDirAutoWorktreeNotify: false })));
+    expect(notice().props.checked).toBe(false);
+    await act(async () => renderer.update(element({ ...bot, defaultWorkingDirAutoWorktreeNotify: true })));
+    expect(notice().props.checked).toBe(true);
+  });
 });
 
 describe('LocalAddressSection & SenderTagSection card-pref toggles', () => {
@@ -436,5 +498,64 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
     const enText = `${chipText(rEn)}\n${helpText(rEn)}`;
     expect(enText).toBe(`${en('botDefaults.oncallBound', { count: 0 })} · ${en('botDefaults.autobound', { count: 1052 })}\n${en('botDefaults.autoboundHelp')}`);
     expect(enText).not.toMatch(/[一-鿿]/);
+  });
+
+  it('CardBehaviorSection shows and saves costDisplay for Feishu bots and hides it when supportedFields narrows to WeCom', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
+    let feishuRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      feishuRenderer = TestRenderer.create(createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_feishu_cost', usageSupported: true, costDisplay: 'off', costDisplaySupported: true } as any,
+        putCardPref: putCardPref as any,
+      }));
+    });
+    activeRenderers.push(feishuRenderer);
+    const dropdown = feishuRenderer.root.findAll(n => n.props.dataInput === 'costDisplay')[0];
+    expect(dropdown).toBeDefined();
+    expect(dropdown!.props.value).toBe('off');
+    await act(async () => { dropdown!.props.onChange('usd'); });
+    expect(putCardPref).toHaveBeenCalledWith({ costDisplay: 'usd' });
+
+    let wecomRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      wecomRenderer = TestRenderer.create(createElement(CardBehaviorSection, {
+        bot: { larkAppId: '', provider: 'wecom', providerBotId: 'wc_cost', usageSupported: true } as any,
+        supportedFields: ['usageDisplay'],
+        putCardPref: putCardPref as any,
+      }));
+    });
+    activeRenderers.push(wecomRenderer);
+    expect(wecomRenderer.root.findAll(n => n.props.dataInput === 'usageDisplay')).toHaveLength(1);
+    expect(wecomRenderer.root.findAll(n => n.props.dataInput === 'costDisplay')).toHaveLength(0);
+  });
+
+  it('shows costDisplay for remote-runner even without native usage support, and hides it when the daemon omits the capability (version skew)', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
+
+    // remote-runner: usageSupported=false hides usageDisplay, but cost is still computed → standalone cost row
+    let remoteRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      remoteRenderer = TestRenderer.create(createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_remote_cost', cliId: 'remote-runner', usageSupported: false, costDisplay: 'usd', costDisplaySupported: true } as any,
+        putCardPref: putCardPref as any,
+      }));
+    });
+    activeRenderers.push(remoteRenderer);
+    expect(remoteRenderer.root.findAll(n => n.props.dataInput === 'usageDisplay')).toHaveLength(0);
+    const remoteCost = remoteRenderer.root.findAll(n => n.props.dataInput === 'costDisplay');
+    expect(remoteCost).toHaveLength(1);
+    expect(remoteCost[0].props.value).toBe('usd');
+
+    // Old daemon in the "restart later" window: new bundle but payload lacks costDisplaySupported.
+    // The control must not appear (saving would 400 on the old daemon).
+    let oldDaemonRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      oldDaemonRenderer = TestRenderer.create(createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_old_daemon', usageSupported: true, costDisplay: 'off' } as any,
+        putCardPref: putCardPref as any,
+      }));
+    });
+    activeRenderers.push(oldDaemonRenderer);
+    expect(oldDaemonRenderer.root.findAll(n => n.props.dataInput === 'costDisplay')).toHaveLength(0);
   });
 });

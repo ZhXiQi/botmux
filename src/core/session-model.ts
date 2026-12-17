@@ -1,6 +1,7 @@
 import { modelPinView, cliMatchesBot, modelPinMatchesCli, type ModelPin } from './model-pin.js';
 import { isPinSuspendedForAdopt } from './shared-adopt.js';
 import { cliModelMayKeepReasoningEffort, reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
+import { isQoderReasoningEffort, type QoderReasoningEffort } from '../services/qoder-model-catalog.js';
 import { isGroupModelCliId, groupModelSettings, type GroupDefaultModels, type GroupModelSettings } from './group-default-models.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { supportsCodexModelSelection } from '../services/codex-model-selection.js';
@@ -20,6 +21,7 @@ export type LaunchModelSession = {
     model?: string;
     codexModelSelection?: import('../services/codex-model-selection.js').CodexModelSelection;
     modelPin?: ModelPin;
+    qoderEffortIntent?: { effort: import('../services/qoder-model-catalog.js').QoderReasoningEffort; model?: string };
     cliSessionId?: string;
     traexAutoModelRuntime?: TraexAutoModelRuntimeState;
     quotaFallback?: QuotaFallbackSessionState;
@@ -186,6 +188,20 @@ export function resolveSessionLaunchModel(
   return resolveSessionLaunchModelChoice(ds, botCfg).model;
 }
 
+/** Latest explicit Qoder-only intent outranks legacy Codex fields, but only for
+ * the same model and a managed (non-adopted) Qoder launch. */
+export function resolveQoderEffortIntent(
+  ds: LaunchModelSession,
+  botCfg: LaunchModelBotConfig | undefined,
+  model: string | undefined,
+): QoderReasoningEffort | undefined {
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg?.cliId;
+  const intent = ds.session.qoderEffortIntent;
+  if (cliId !== 'qodercli' || !intent || !isQoderReasoningEffort(intent.effort) || isPinSuspendedForAdopt(ds)) return;
+  if (intent.model?.trim() && intent.model.trim().toLowerCase() !== model?.trim().toLowerCase()) return;
+  return intent.effort;
+}
+
 /** A topic override is used only for the model it was chosen for. */
 export function resolveTopicReasoningEffort(
   session: { topicReasoningEffort?: { model: string; effort: CodexReasoningEffort } },
@@ -204,17 +220,41 @@ export function resolveSessionLaunchEffort(
   fallback: CodexReasoningEffort | undefined,
 ): CodexReasoningEffort | undefined {
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
-  // A saved Claude preference survives an incompatible launch model. Cold
-  // resume and in-worker restart both omit it until the model supports it.
-  const compatible = cliId === 'claude-code' && fallback && !cliModelMayKeepReasoningEffort(cliId, model, fallback)
+  if (resolveQoderEffortIntent(ds, botCfg, model)) return undefined;
+  // Uniform constraint keyed on the FINAL effective launch model (the same
+  // `model` the argv builders receive), not on where the level came from.
+  // Antigravity `-thinking` ids encode the tier in the model id and agy hard
+  // rejects a standalone --effort for them; the capability table reports no
+  // levels for exactly those ids. This single gate covers every source — pin
+  // effort, residual row/snapshot effort, a mismatched or adopt-suspended pin
+  // returning `prior`, and a frozen dispatchLaunchSpec — without touching the
+  // priority boundaries below for effort-capable models.
+  if (cliId === 'antigravity' && model && reasoningEffortsForCliModel(cliId, model).length === 0) return undefined;
+  // A saved Claude / Qoder preference survives an incompatible launch model.
+  // Cold resume and in-worker restart omit it until the model supports it.
+  const compatible = (cliId === 'claude-code' || cliId === 'qodercli') && fallback && !cliModelMayKeepReasoningEffort(cliId, model, fallback)
     ? undefined : fallback;
   const prior = resolveTopicReasoningEffort(ds.session, cliId, model, compatible);
   const pin = ds.session.modelPin;
   if (pin && ds.session.dispatchLaunchSpec) return ds.session.dispatchLaunchSpec.effective.reasoningEffort;
-  if (!pin?.effort || !modelPinMatchesCli(ds.session, botCfg) || isPinSuspendedForAdopt(ds)) return prior;
+  if (!pin || !modelPinMatchesCli(ds.session, botCfg) || isPinSuspendedForAdopt(ds)) return prior;
   // Claude gateways can assign different capabilities to case-distinct IDs.
   const sameModel = cliId === 'claude-code' ? pin.model === model : pin.model.toLowerCase() === model?.toLowerCase();
   if (!sameModel) return prior;
+  if (!pin.effort) {
+    if (cliId !== 'antigravity' || !prior) return prior;
+    // Antigravity tier models encode the level in the final id segment
+    // (`gemini-4-neon-high`, `claude-opus-5-5-medium`, …); agy rejects or
+    // overrides a stale --effort that disagrees with that variant. A model-only
+    // pin must derive the level from the id instead of inheriting the previous
+    // session model's. Levels without a supported --effort value (xhigh/max in
+    // the verified table) resolve to undefined so --model selects the tier.
+    // `-thinking` ids never reach this regex: the final-model gate above drops
+    // their effort before the pin branch runs.
+    const variant = /-(low|medium|high|xhigh|max)$/.exec(pin.model.trim().toLowerCase())?.[1];
+    if (!variant) return prior;
+    return reasoningEffortsForCliModel(cliId, model).find(level => level === variant);
+  }
   // Same keep-rule as config load: a pinned Codex level the table cannot refute
   // was catalogue-verified by /modelpin; the worker's launch check decides.
   return cliModelMayKeepReasoningEffort(cliId, model, pin.effort) ? pin.effort
@@ -227,9 +267,10 @@ export function resolveSessionModelPinView(
   botCfg?: LaunchModelBotConfig,
 ) {
   const model = resolveSessionLaunchModel(ds, botCfg);
-  const effort = resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort);
+  const effort = resolveQoderEffortIntent(ds, botCfg, model)
+    ?? resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort);
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
-  const currentEffort = cliId === 'claude-code' ? ds.activeReasoningEffort
+  const currentEffort = (cliId === 'claude-code' || cliId === 'qodercli') ? ds.activeReasoningEffort
     : resolveTopicReasoningEffort(ds.session, cliId, ds.activeModel, undefined) ?? ds.session.reasoningEffort ?? ds.activeReasoningEffort;
   return modelPinView(ds.session, botCfg, { spawnModelOverride: ds.spawnModelOverride, model, effort,
     currentModel: ds.activeModel, currentEffort, adopted: isPinSuspendedForAdopt(ds) });

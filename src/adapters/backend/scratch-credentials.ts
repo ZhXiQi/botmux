@@ -79,7 +79,7 @@ export interface ScratchSecrets {
 //      files in place, and a directory bind resolves names live so a persistent
 //      tmux pane reads the refreshed identity each turn.
 const CLI_IDENTITY_DIR = 'cli-identity';
-const PER_PERSON_SECRET_DIRS = ['vc-meeting-daemon-auth', 'bytedcli-home', 'oauth-pending', 'session-turns'];
+const PER_PERSON_SECRET_DIRS = ['vc-meeting-daemon-auth', 'bytedcli-home', 'oauth-pending', 'oauth-claims', '.dashboard-secret.dispatch-launch-keys', 'session-turns'];
 function sessionIdentityDirName(sessionId: string): string {
   return `${sessionId}.bin`;
 }
@@ -111,6 +111,10 @@ export function enumerateScratchSecretPaths(input: ScratchSecretInput): ScratchS
   const readOnlyCarve = new Set<string>();
   const nativeReadWriteCarve = new Set<string>();
   const homeDir = input.homeDir || osHomedir();
+  // Bind numeric revocation metadata from the live host read-only, so a COW
+  // snapshot or another daemon cannot retain or rewrite an earlier epoch.
+  const epochDir = join(homeDir, '.botmux', 'data', 'cli-auth-epoch');
+  if (input.sessionId && isDir(epochDir)) readOnlyCarve.add(epochDir);
   const addFile = (p: string | undefined): void => {
     if (p && isFileOrLink(p)) out.add(p);
   };

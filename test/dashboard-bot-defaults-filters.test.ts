@@ -5,6 +5,7 @@ import {
   botDefaultsSectionDomId, botEffectiveSummary, botModifiedSectionIds, type BotDefaultsRow,
 } from '../src/dashboard/web/bot-defaults.js';
 import { BdTabGrid, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
+import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 import { botDefaultsPayload, sparseOverridesFromRawBotConfig } from '../src/dashboard/bot-payload.js';
@@ -25,6 +26,11 @@ const maple: BotDefaultsRow = {
 };
 
 describe('Bot settings summaries', () => {
+  it('keeps dormant document delivery discoverable as a modified identity setting', () => {
+    expect(botModifiedSectionIds({ ...maple, larkBotDocumentDelivery: true, triggerUserAuth: { enabled: false } }))
+      .toEqual(new Set(['trigger-user-auth']));
+    expect(botModifiedSectionIds({ ...maple, larkBotDocumentDelivery: false })).toEqual(new Set());
+  });
   it('summarizes manual, default directory and on-call configurations', () => {
     expect(botEffectiveSummary(maple)).toEqual({
       cli: 'claude-code', model: null, autoModel: false, workingDirMode: 'manual', sandbox: 'off',
@@ -66,7 +72,7 @@ describe('Bot settings summaries', () => {
       commandTriggersConfigured: true, blockedUsersConfigured: true,
     });
     expect(modified).toEqual(new Set([
-      'agent', 'working-dir', 'command-trigger', 'codex-archive', 'prompt-cache', 'startup-commands', 'sandbox',
+      'agent', 'working-dir', 'oncall-owner-group-follow', 'command-trigger', 'codex-archive', 'prompt-cache', 'startup-commands', 'sandbox',
       'trigger-user-auth', 'lark-tool-binding', 'blocked-users', 'card-behavior', 'local-address', 'reply-delivery',
     ]));
   });
@@ -145,6 +151,13 @@ describe('Bot settings summaries', () => {
     });
     expect(empty).not.toContain('command-trigger');
     expect(empty).not.toContain('blocked-users');
+  });
+
+  it('keeps the modified automation on Working Directory for a Lark-branded Bot', () => {
+    const modified = botModifiedSectionIds({ ...maple, brand: 'lark', ownerGroupFollow: { enabled: true }, autoStartOnGroupJoin: true });
+    expect(modified).toContain('working-dir');
+    expect(modified).not.toContain('oncall-owner-group-follow');
+    expect(modified).not.toContain('oncall-auto-start');
   });
 });
 
@@ -246,11 +259,63 @@ describe('BotDefaultsPage summary and filters', () => {
     });
   }
 
+  it('shows automation, feedback and traces only on their respective Oncall pages', async () => {
+    await mount();
+    await click({ id: 'bd-tab-oncall' });
+    const panel = renderer.root.findByProps({ id: 'bd-panel-oncall' });
+    expect(panel.props.hidden).toBe(false);
+    const visible = () => panel.findAll(node => node.type === 'section' && !node.props.hidden
+      && node.props.id?.startsWith('bd-section-oncall-')).map(node => node.props.id);
+    await click({ 'data-oncall-page': 'traces' });
+    expect(visible()).toEqual(['bd-section-oncall-traces']);
+    await click({ 'data-oncall-page': 'feedback' });
+    expect(visible()).toEqual(['bd-section-oncall-feedback']);
+    const feedback = tile('oncall-feedback');
+    expect(feedback.findByProps({ 'data-action': 'apply-oncall-feedback-preset' })).toBeDefined();
+    expect(feedback.findByProps({ 'data-field': 'feedback-audience' })).toBeDefined();
+    await click({ 'data-oncall-page': 'automation' });
+    expect(visible()).toEqual(['bd-section-oncall-owner-group-follow', 'bd-section-oncall-auto-start']);
+    const follow = tile('oncall-owner-group-follow');
+    expect(follow.findAllByType('details')).toHaveLength(0);
+    for (const list of ['includeRules', 'excludeRules']) {
+      const rules = follow.findByProps({ 'data-owner-group-follow-rules': list });
+      expect(rules.findByProps({ 'data-input': 'ownerGroupFollowRulePattern' })).toBeDefined();
+    }
+    expect(follow.findByProps({ 'data-input': 'ownerGroupFollowTestName' })).toBeDefined();
+    const autoStart = tile('oncall-auto-start');
+    expect(autoStart.findAllByType('details')).toHaveLength(0);
+    for (const field of ['autoJoinPrompt', 'autoJoinSeed', 'groupJoinCommand', 'autoStartExcludedChats']) {
+      expect(autoStart.findByProps({ 'data-input': field })).toBeDefined();
+    }
+  });
+
+  it('selects an Oncall tab-only link without scrolling to the sticky tab button', async () => {
+    const scrollIntoView = vi.fn();
+    const tabButton = { scrollIntoView, style: {}, offsetWidth: 100, classList: { add: vi.fn(), remove: vi.fn() } };
+    const getElementById = vi.fn(id => id === 'bd-tab-oncall' ? tabButton : null);
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('location', { hash: '#/bot-defaults?tab=oncall' });
+    vi.stubGlobal('window', {
+      requestAnimationFrame: (callback: FrameRequestCallback) => frames.push(callback),
+      cancelAnimationFrame: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      setTimeout: vi.fn(), matchMedia: () => ({ matches: false }),
+    });
+    vi.stubGlobal('document', { getElementById, querySelector: () => null });
+    await mount();
+    expect(renderer.root.findByProps({ id: 'bd-tab-oncall' }).props['aria-selected']).toBe(true);
+    await act(async () => { for (const frame of frames) frame(0); });
+    expect(tabButton.classList.add).toHaveBeenCalledWith('palette-target-flash');
+    expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+
   it('matches titles and translated field labels, combines filters and clears no results', async () => {
     await mount();
+    await click({ id: 'bd-tab-oncall' });
+    await click({ 'data-action': 'oncall-search' });
     await input(t('botDefaults.ownerGroupFollowEnabled').toLocaleUpperCase());
-    expect(tile('working-dir').props.hidden).toBe(false);
-    expect(tile('agent').props.hidden).toBe(true);
+    expect(tile('oncall-owner-group-follow').props.hidden).toBe(false);
+    expect(tile('oncall-auto-start').props.hidden).toBe(true);
+    await click({ id: 'bd-tab-common' });
     await input(t('botDefaults.sectionRole'));
     expect(tile('role').props.hidden).toBe(false);
     await click({ 'data-action': 'bot-defaults-modified-only' });
@@ -275,7 +340,7 @@ describe('BotDefaultsPage summary and filters', () => {
     await click({ 'data-action': 'bot-defaults-modified-only' });
     expect(tile('working-dir').props.hidden).toBe(false);
     await act(async () => {
-      renderer.root.find(node => node.props.role === 'button' && node.props['data-appid'] === maple.larkAppId).props.onClick();
+      renderer.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!.props.onChange(`lark:${maple.larkAppId}`);
     });
     expect(tile('working-dir').props.hidden).toBe(true);
     expect(renderer.root.findByProps({ 'data-action': 'bot-defaults-modified-only' }).props['aria-pressed']).toBe(true);

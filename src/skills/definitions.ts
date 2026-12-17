@@ -240,12 +240,14 @@ botmux session rename "排障｜支付链路超时"
 
 const HISTORY_SKILL = `---
 name: botmux-history
-description: 需要查看当前飞书会话历史消息时触发。话题/thread 会话默认拉话题内消息；普通群 chat-scope 会话拉整群最近 N 条（默认 50，用 --limit 调节）。普通群通过 /t 或 per-bot 配置开出的 thread 会话也按话题内读取。在 thread 内如果需要 thread 外的群聊上下文，用 --scope ambient。适合"看看之前聊了什么"、"最近的消息"、"上下文"类请求。在 CLI 会话内自动推断 session-id。
+description: 当前任务的前文不足时，按需回查当前 Agent 会话的飞书和可用的 Dashboard 记录。话题会话的飞书范围是当前话题；普通群 chat-scope 会话的飞书范围是整群。在 thread 内需要 thread 外的群聊上下文时，用 --scope ambient。在 CLI 会话内自动推断 session-id。
 ---
 
 # botmux-history — 读取会话消息历史
 
-想回顾当前飞书会话里用户之前发过什么、别的机器人说了什么时使用。**话题群和普通群都支持**：默认按当前 session 范围读取；话题/thread 会话只返回当前话题内消息，普通群 chat-scope 会话返回整群最近 N 条（默认 50，按时间倒序取尾部、再按时间正序返回）。普通群通过 \`/t\` 或 per-bot 的普通群开话题回复配置启动时，也会是 thread 会话。觉得历史太多就把 \`--limit\` 调小，需要更多上下文就调大。
+用已有上下文直接续聊。缺少能影响当前答复或工作的前文时，用本命令按需回查（默认最近 50 条，按时间正序返回，用 \`--limit\` 调节）。**话题群和普通群都支持**：默认飞书范围是当前话题或 chat-scope 整群。普通群通过 \`/t\` 或 per-bot 的普通群开话题回复配置启动时，也会是 thread 会话。
+
+在已验证的原会话进程中，默认范围会把同一会话已处理的 Dashboard 消息与飞书消息按时间合并。\`source: "dashboard"\` 表示可用于承接任务的私密前文。引用或转发后台内容须走现有的后台发布或授权代发流程。显式指定 \`--scope thread\`、\`chat\` 或 \`ambient\` 只查飞书。某次查询没有结果，只说明该范围和窗口内没有匹配，不能据此否定本会话中已经聊过的事。
 
 如果你在 thread 里需要读取 thread 外的群聊上下文（典型场景：用户在普通群讨论后用 \`/t\` 或普通群开话题回复单开话题叫你处理），使用 \`botmux history --scope ambient --limit 20\`。它会读取当前 thread 所在群里、thread root 之前的最近消息，并排除当前 thread 本身，适合作为环境上下文。注意隐私边界：ambient 会读取 thread 外群聊消息，仅在用户明确需要群聊背景时使用，并优先使用较小的 limit。
 
@@ -283,7 +285,7 @@ botmux history --with-card-json
 
 筛选只覆盖 \`--limit\` 取得的最近消息窗口，\`--since\` 包含边界、\`--until\` 不包含边界，推荐 ISO 时间带时区。\`retrieval\` 返回列出/筛选/返回的数量、筛选范围、待展开消息和详情失败消息；\`countLimitReached\` 表示已碰到条数上限，不证明已检索全部历史。索引中 \`queryMatch=deferred\` 的卡片/转发仍需核验关键词，不能当作不匹配丢掉。\`--view index\` 与 \`--with-card-json\` 不能同时用。
 
-先从索引选择 id，再运行 \`botmux quoted <id> [<id> ...] --no-download\` 取文本详情；需要附件时去掉 \`--no-download\`。每次命令重新取证，命令内只合并同一消息、同一表示形式的重复请求，并限制读取并发。
+飞书记录可从索引选择 id，再运行 \`botmux quoted <id> [<id> ...] --no-download\` 取文本详情；需要附件时去掉 \`--no-download\`。后台记录用 \`turnId\` 标识，切回 \`--view full\` 可读正文和附件名称（不下载附件）。混合结果中 \`total\` 包含两个来源，\`retrieval\` 的读取与详情计数针对飞书记录。
 
 JSON 格式，字段：
 
@@ -764,7 +766,7 @@ botmux send --mention ou_xxx "帮忙看下这段代码"
 
 定时任务等没有本轮发送者的自动回合，有明确收件人时用 --mention，没有明确收件人时用 --no-mention；不要使用 --mention-back，也不要从会话 owner 或历史发送者推断收件人。
 
-每条回复**必须显式做出 @ 决策**，否则 \`botmux send\` 报错（exit 2）不发送。三选一：
+在原群会话或原话题里用 \`--response-kind final\` 交付普通文本/卡片结果，且能确认本轮真人发起人、正文和卡片没有其它 @ 收件人时，默认 @ 该发起人。真人不可证、存在其它收件人或纯文件/纯视频等场景仍需显式做出 @ 决策。
 
 | flag | 何时用 |
 |---|---|
@@ -880,8 +882,8 @@ sandbox 内也可以用 \`--into <om_话题根消息id>\` 往已有话题追加�
 | \`--top-level\` | 发顶层消息（不回复进当前话题）；自动跳过"发送给/cc" footer |
 | \`--chat-id <oc_xxx>\` | 指定目标群（默认当前会话所在群）；常和 \`--top-level\` 一起用做跨群发布 |
 | \`--into <om_xxx>\` | 指定回复进目标群的话题根消息（root_id）；跨群话题回复用 \`--chat-id <oc_xxx> --into <om_xxx>\` |
-| \`--follow-thread-at\` | 跨群发送时追踪该消息话题内的 @本bot 回复回源会话（默认开启） |
-| \`--no-follow-thread\` | 跨群发送时不追踪该消息话题内的回复回源会话 |
+| \`--follow-thread-at\` | 跨群发送默认开启；同群话题会话用 \`--top-level\` / \`--into <其他话题>\` 发送时显式传此项，追踪其话题内的 @本bot 回复回源会话 |
+| \`--no-follow-thread\` | 关闭本次发送话题内的 @本bot 回复追踪回源会话 |
 | \`--session-id <id>\` | 手动指定 session（通常自动推断，不需要传） |
 
 ## 输出
@@ -895,7 +897,7 @@ sandbox 内也可以用 \`--into <om_话题根消息id>\` 往已有话题追加�
 
 const BOTS_SKILL = `---
 name: botmux-bots
-description: 列出可协作的机器人（协作花名册）。默认列**当前飞书群内**的 bot（含能力标签、是否有团队角色、能否可靠 @ 到它）；加 --scope team 则跨机列**同团队、已 opt-in** 的 agent 供按专长发现，并可用 create-group --team 拉进新群、或 bots invite 补进已有团队群。在需要点名协作、交棒队友、跨机找/拉别人的 agent，或用户说"拉个群""拉几个 bot 一起讨论"要新建群时使用（本机 bot 建群用 create-group --bot）。
+description: 列出可协作的机器人（协作花名册）。默认列**当前飞书群内**的 bot（含能力标签、是否有团队角色、能否可靠 @ 到它）；加 --scope team 则跨机列**同团队、已 opt-in** 的 agent 供按专长发现，并可用 create-group --team 拉进新群、或 bots invite 补进已有群（未绑平台时用 bots invite --bot 按名字从本机 / 联邦名册补）。在需要点名协作、交棒队友、跨机找/拉别人的 agent，或用户说"拉个群""拉几个 bot 一起讨论"要新建群时使用（本机 bot 建群用 create-group --bot）。
 ---
 
 # botmux-bots — 协作花名册（群内 + 团队维度）
@@ -971,7 +973,21 @@ botmux create-group --name "群名" --bot <name|larkAppId> [--bot ...] \\
 - 要群里一开场就有人干活：\`--kickoff-bot\` 填 creator **以外**的某个 bot 的 open_id（从 creator 视角，建群后可用 \`botmux bots list\` 在新群里取），creator 会 @ 它发 \`--kickoff-prompt\`。也可以建完群后在群里自己发开场消息 @ 各 bot。
 - stdout 第一行就是 chatId。**只要拿到了 chatId，就不要重建群**——后续步骤失败只在 stderr 告警，去补那一步即可。
 - stderr 出现"邀请都返回成功，但回读群里只有 N 个 bot"时：用 \`botmux bots list\` 在新群里核对缺了谁，再在群里用 \`/invite\` 补，不要重建。
-- 只认**本机** bots.json 里的 bot。别的机器上的同租户 bot，建完群后在群里用 \`/invite\` 补；跨团队/跨租户的 agent 走下面的 \`--scope team\`。
+- \`--bot\` 先查本机 bots.json，查不到再查团队 / 联邦名册（别的机器上的 bot 也能直接写名字拉进新群）；建群者必须是本机 bot。
+
+## 往已有群补 bot：bots invite --bot（不需要绑定平台）
+
+用户说"把 X、Y 叫进来/拉进这个群"，而且群已经在了时，**不要另建新群**，直接：
+
+\`\`\`bash
+botmux bots invite --bot <name|larkAppId> [--bot ...] [--json-status]   # 会话内默认当前群
+\`\`\`
+
+- 解析和 \`create-group --bot\` 一样：本机 bots.json + 团队 / 联邦名册，跨机的 bot 写名字即可。同名对应多个 bot 会报错并列出候选，改用 larkAppId；名册里没有的拒绝。
+- 只在**本轮由 owner / 授权用户发起**时能用；别人在群里让你拉人会被拒绝，这是预期的。
+- 会话内只能往当前群补；不能用于私聊和机器人大厅。
+- 只拉 bot，它的 owner 由对方机器的 daemon 入群后自动补拉。stdout 第一行是 chatId；有没拉进来的 bot 会在 stderr 说明原因并非零退出。
+- \`--json-status\` 的本机模式字段：\`added\` 是飞书 ACK 受理的 appId 账本（不等于逐目标成员身份已证实）；\`invalidBotIds\` 只放明确拒绝（invalid id / 业务错误码）；\`unknownOutcomeBotIds\` 放超时/网络/5xx/中断等结果未知的目标（服务端可能已入群，需 \`botmux bots list\` 核对，不要当失败 id 重试成重复操作）；\`countReadback\` 是 bot_count 总量对账（\`certainty\` 为 \`definite\`/\`uncertain\`，降级名册下的平计数按不确定处理）。
 
 ## 团队维度：跨机发现 + 拉群（--scope team）
 
@@ -1002,7 +1018,8 @@ team scope 输出的 \`agents[]\` 每项：\`appId\`（拉群/补人就用它）
 - \`create-group --team\`：跨机、把**同团队但不在任何共同群**的 agent + owner **新建**成一个聚焦群。"首次把没见过面的 agent 聚到一起"。
 - \`bots invite --chat\`：把同团队 agent + 各自 owner 加进一个**你已在场、且平台机器人也在**的群（跨机、machine-auth、只认 appId）。"群已经在了，往里补同团队的人（含其 owner）"。
 - \`/invite\`（飞书群内 slash）：把 bot 加进**当前已存在的**群，走飞书原生加成员，**限同租户**、只拉 bot 不带 owner。"群在了，把某个同租户 bot 也拉进来"。
-- 一句话：本机 bot 新建群 → \`create-group --bot\`；跨 team 从零聚人 → \`create-group --team\`；往你已在场的群补同团队的人 → \`bots invite\`；当前群补同租户 bot → \`/invite\`。
+- \`bots invite --bot\`：不需要平台，把本机或联邦名册里的 bot 补进**已有**群（会话内默认当前群，限 owner 发起的回合）。
+- 一句话：本机 bot 新建群 → \`create-group --bot\`；跨 team 从零聚人 → \`create-group --team\`；往你已在场的群补同团队的人 → \`bots invite\`（未绑平台用 \`bots invite --bot\`）；当前群补同租户 bot → \`/invite\`。
 
 ## 要把任务交棒给别的机器人？
 

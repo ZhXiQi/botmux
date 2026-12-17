@@ -38,6 +38,14 @@ Botmux 提供的短期 bot token。
 
 与按触发人鉴权的叠加：`triggerUserAuth` 开启且覆盖 lark-cli（勾了「飞书用户身份」，或旧配置的 `tools` 含 `lark-cli`）时，`--as user` 只认发起人本人，这个开关不生效，行为与以前完全一致（含无人值守回合的私信通知、平台授权卡片）。`triggerUserAuth` 开启但不含飞书用户身份时，`--as user` 原生执行（见下表），同样不涉及这个开关。只有 `triggerUserAuth` 关闭，或开启但只覆盖其他工具（旧配置 `tools: ["bytedcli"]`）时才会回退。`larkToolBinding` 关闭时 lark-cli 走宿主原生环境，也不涉及这个开关。
 
+## 显式绑定的个人 Bot 回合（`botActorOwnerBindings` + `triggerUserAuth.allowBotActorOwner`）
+
+接收方 Bot 在 canonical `bots.json` 中配置了 `botActorOwnerBindings`（双 ID 精确匹配发送方 Bot 的 `sourceBotOpenId` + `sourceBotUnionId`，并经目标 App 通讯录实时核验 `ownerUnionId` 与 `ownerEmail`），且显式开启 `triggerUserAuth.enabled: true` 与 `triggerUserAuth.allowBotActorOwner: true`（默认关闭）时，已核验的 `trustedCaller.botOwner` 可用于本机 `botmux actor current`、`botmux auth request / status`、`lark-cli --as user` 与按触发人发布的 CLI 身份：
+
+- 仅当当前回合是飞书盖章的 Bot 消息、`botOwner.source === "bot_config"`、来源完整（`provenanceIncomplete` 为假）、Owner 不在黑名单内、且回合内没有其他真人插话合并时生效；任何条件不满足或配置中途关闭均 fail-closed 拒绝。
+- 每次授权/取票均记录审计日志 `[bot-actor-owner:audit] route=... bot=... session=... turn=... source_bot=... owner=...`，并在异步调用后再次复核实时配置与回合归属。
+- 该策略只认目标 Bot 自己的 canonical `bots.json` 显式绑定，不自动反查任意 Bot 的飞书应用创建人，也不改变 `BOTMUX_AS` 或已签发委派（`delegated`）回合的既有规则。
+
 ## 与按触发人鉴权（triggerUserAuth）的关系
 
 `larkToolBinding` 与 `triggerUserAuth` 职责明确分立：
@@ -157,8 +165,9 @@ bot 读取失败后，agent 可根据任务与错误尝试 user。包装器不�
 - 默认开启（未配置或显式开启）。已接入的会话恢复或重启时重新评估配置。
 - 当关闭该配置并重启（`/restart`）或恢复时，自动清理会话目录下的 `lark-tool-binding.json`、`lark-config/` 及托管包装脚本 `binDir/lark-cli`，且不会误伤 `triggerUserAuth` 包装脚本（如 `bytedcli` 或 trigger-user `lark-cli`）或其它文件。
 - 绑定入口与 `triggerUserAuth` 包装脚本共用同一个 `binDir`，绑定会话不论是否开启按触发人鉴权都会把它放到 PATH 最前面。因此 `triggerUserAuth` 关闭（或不再覆盖某个工具）时，该工具的 trigger-user 包装脚本必须移除，否则它会继续拦截调用，而 daemon 已不再发布身份，每次调用都被拒绝：worker 每次 spawn 时按当时的配置移除，只移除带 trigger-user 包装脚本标记的文件。与 `triggerUserAuth` 的「下个会话生效」一致，关闭或重新开启都只对之后 spawn 的 worker 生效（新会话、`/restart`、daemon 重启）；运行中的 worker 保持它启动时的包装，不在运行中删除，避免运行中再打开时包装已经不在、工具静默以本机登录态执行。
-- 远端后端、adopt、外部 app-server、workflow 和无飞书通道的会话不使用应用绑定。
-- Linux 本机受管会话的 user 调用须通过当前执行的进程证明，覆盖标准 PTY/Tmux 与托管 RPC（如 Codex）。macOS 保留应用绑定和当前用户解析，不提供旧后台进程跨轮隔离保证。
+- 远端后端、adopt、外部 app-server、普通 workflow 和无飞书通道的会话不使用应用绑定。daemon 启动的 v3 ephemeral 节点是下述唯一例外。
+- daemon 启动的 v3 ephemeral attempt 在 Bot 未显式关闭 `larkToolBinding` 且非 `apiOnly` 时安装同一受管入口。它的合成 sessionId 只进入 daemon 内存中的 attempt 专用身份注册表，不进入聊天 sessionStore；结束、取消或 worker 退出时注销并清理会话身份目录。`--as user` 只认 run 创建时认证冻结的 `chatBinding.ownerOpenId`，工作流来源不明或没有合法发起人时 fail-closed，不因 `larkUserOwnerFallback` 借用主人或宿主机身份；未授权或缺 scope 时，由原飞书会话中的发起人 `/login` 后重试该节点。
+- Linux 本机受管会话的 user 调用须通过当前执行的进程证明，覆盖标准 PTY/Tmux、daemon 注册的 v3 ephemeral attempt 与托管 RPC（如 Codex）。macOS 保留应用绑定和当前用户解析，不提供旧后台进程跨轮隔离保证。
 
 ## 实现
 
@@ -167,6 +176,8 @@ bot 读取失败后，agent 可根据任务与错误尝试 user。包装器不�
 工具启动前清除继承的旧应用/用户凭证变量，再注入本次 App ID、品牌及 bot 或 user 凭证。用户 token 不得跨应用使用；有发起人但无法核验的回合不会借用 owner 或机器默认账户，只有确认没有发起人的回合才按 `larkUserOwnerFallback` 使用 owner 自己的授权（见上文）。CLI 原有 stdout、stderr、退出码和工作目录保持。
 
 bot 调用从当前应用的 SDK 获取 tenant access token，复用其缓存和到期刷新，再通过 `LARKSUITE_CLI_TENANT_ACCESS_TOKEN` 交给工具；不向工具传递 App Secret，也不在会话启动时固定 token。凭证获取失败时拒绝执行。
+
+平台托管的机器人执行 bot 调用时，包装器在本次调用内起两个只监听 `127.0.0.1` 的本机端口（一个给 lark-cli 的 CONNECT 代理，一个内部 TLS 端点），请求经 daemon 转给托管通道，调用结束即关闭。默认用随机端口；会话外层套了按端口放行本机连接的沙箱（如自定义 macOS `sandbox-exec` 配置）时，可在 bot 的 `env` 配置或会话启动环境里设 `BOTMUX_LARK_TOOL_PROXY_PORTS=30000-30019` 这样的端口段（避开系统自动分配的临时端口区间，也不要分给别的服务：macOS 上别的服务监听 `0.0.0.0` 的同号端口时不会被识别为占用），两个端口都从段内按顺序取第一个空闲的，再在沙箱里只放行这一段。每次调用占两个端口，段的大小按「同时跑的 lark-cli 调用数 × 2」留；段内没有空闲端口时报 `lark_tool_hosted_proxy_ports_exhausted`，格式不对时调用前直接报错，不会退回随机端口。bot `env`、全局 `sessionEnv` 与 Dashboard 会话环境变量走同一条 per-pane 传递链，默认 tmux 后端也会送达；写入 `~/.botmux/.env` 的机器级值在会话内触发的 restart 中也会重新读取。`envPolicy.mode=strict` 时 bot/global 配置层照常生效，只放在 daemon 进程环境里的值则须把这一精确键名加入该 bot 的 `envPolicy.inherit`。
 
 工具路径按合并后的 bot `env.PATH` 解析。参数取值类型和 `--as` 支持情况取自该 lark-cli 二进制的本地 `--help`，包括快捷命令和原生 API 命令；无法识别的参数在执行前报错，不能靠猜测删除业务参数。若显式指定 `--profile <profile>` 且 profile 不等于当前 Bot 的 App ID，则直接透传宿主原生环境和对应 profile 执行（使用宿主环境，不受当前 bot 凭证及按触发人鉴权约束）；若等于当前 Bot 的 App ID，则归一化为托管 Bot 身份。`event list/schema`、`doctor --offline` 等本地命令不取凭证，也不追加 `--as`。
 
@@ -179,3 +190,28 @@ bot 调用从当前应用的 SDK 获取 tenant access token，复用其缓存和
 ## 验证
 
 覆盖新/旧会话分流、同应用 bot/user、Feishu/Lark 品牌、缺少授权、参数冲突、macOS 无进程校验依赖、真实 runner 与 worker、登录 shell 和编译态入口。真实资源访问仍取决于应用 scope、用户授权及资源共享权限。
+
+## Bot 创建文档并转交
+
+`larkBotDocumentDelivery` 默认关闭。仅当 ByteCloud 为「机器读取、发起人写入」混合模式、`lark-user` 未启用且应用绑定开启时生效。Dashboard「Bot 默认设置」可保存该选择；切换模式或能力后选择休眠，再满足条件时恢复。CLI 可查询本会话的实际策略：
+
+```json
+{"mode":"bot","policyOnly":true}
+```
+
+绑定的 `lark-tool-identity` 响应包含 `documentDelivery`。查询已有文档时增加 `documentId`，`documentIdentity` 只有对宿主登记的同一 Bot 产物及其已登记素材，并且本轮核验的归属对象与原交付对象一致时才返回 `bot`；其他请求者返回 `user`，保留原用户身份访问流程。直接请求不属于本轮归属对象的受管素材 Bot 凭据会拒绝。已有共享报告不会仅因开关开启就改用 Bot。
+
+开启后，受管 `lark-cli docs +create` 由宿主执行，随后转交 owner，并保留 Bot 的编辑权限（`remove_old_owner=false`、`old_owner_perm=edit`）。归属对象来自 daemon 认证的本轮真人、已验证的任务委托或定时任务执行人。明确由 Bot 发起且没有委托真人、或真正无人发起的运行，转交本机 lark-cli 当前登录用户。无法核验已知真人时直接拒绝，不改用机器或 Bot 主人。机器账号先用自己的 UAT 调用 `user_info`，核对来源登录的 open_id；跨应用使用经核验邮箱映射到目标应用，再用该邮箱转交。来源应用的 open_id 不会复制到目标应用。
+
+宿主使用固定 native lark-cli 和独立临时配置；配置不含个人登录、App Secret 或刷新票，避免 CLI 自动给机器登录用户添加权限。`--content` / `--reference-map` 的 `@file` 和 stdin 在调用端读为有界内容，再传入宿主；媒体插入、上传和封面更新使用有界文件字节。正文中的本地资源路径或需由宿主下载的图片 URL 会明确拒绝，可改用 `docs +media-insert`。创建与回读 JSON 保持 native 格式，额外添加 `document_delivery`。
+
+宿主在任何外部创建前，先将请求、内容摘要、会话、身份回合和原归属对象写入私有 `lark-document-delivery-v1` journal。同一身份回合的相同规范化请求只创建一次；创建输出不明时保留 reservation，不自动重建。创建成功后先保存原 `document_id`，再转交并核验真实 owner 及 Bot 编辑权限。创建记录与修改 reservation 有明确类别；修改只关联原创建记录，未知修改结果不会遮住文档和素材的创建证明。`transfer_pending`、`policy_changed`、`timed_out`、`journal_persist_failed` 或 native 失败时，CLI 以 77 退出，并保留已知文档 ID。**跨重启或后续回合恢复转交时，使用原 ID 执行 `docs +fetch --doc <原ID> --as bot`，不要再次执行 `+create`。** 宿主会先恢复原文档的待完成转交，再回读；新回合明确请求新建文档时才创建新产物。
+
+已登记文档的 `+fetch`、`+update` 与媒体操作保留原文档 ID，并使用 Bot。新增画板和素材仅从宿主执行的 native 返回值登记，调用端提交的任意 token 或 reference map 不构成创建证明。原归属对象可在同一 Bot 的后续会话继续回读与修改；宿主再次核验当前请求者与原归属对象一致。未登记文档沿用原身份流程。已登记画板及媒体的受支持查询、更新和导出固定使用 Bot；无法安全归类的操作与跨应用 `--profile` 创建会明确拒绝。
+
+当前宿主交付要求 Linux 的当前进程、回合与 worker 证明；其他平台在该开关生效时拒绝受管创建，开关关闭的既有行为不受影响。执行、身份查询、转交和核验之间的每个等待点都会复查配置、会话状态、原发起人及任务授权；请求预算到期时，实际等待会结束并返回已知原文档 ID，而不只设置 abort 标记。旧 SDK 请求即使随后返回，也不能继续发起转交、追加 API 调用或覆盖新的交付状态；人工暂停或配置修改不会将原文档转交给后来者。文档 native 执行上限 90 秒，宿主整条请求上限 150 秒，客户端及保护代理留有额外完成时间；个人凭据请求仍用既有超时。
+
+journal 是强制宿主私有路径，即使配置更深的 `sandboxPaths` 也不能授予 CLI 读写权限。普通沙箱预建的、同 UID 拥有且为空的物理目录，可在目录 FD 核验后收紧为私有权限再启用；非空目录、符号链接、UID 不符、无法收紧或核验期间被替换的目录不接管。旧的暖沙箱在升级后会冷启动一次，应用新路径屏蔽。此流程仍需要 Bot 的文档创建、素材写入、文档元数据、权限查询和 owner 转交权限，以及目标归属对象在应用内可见；权限不足时保留原产物并报告待恢复状态。
+
+
+宿主已经获得创建结果、但 journal 无法写入时，会返回完整 native 结果、已知 ID 和 `journal_persist_failed`，不转交、不重建。宿主只在进程内保留自己执行产生的创建 receipt（最多 32 条、合计 32 MiB），并绑定原有 durable creating reservation、内容摘要、身份回合和原归属对象；该 receipt 不是调用端可提交的证明。文件系统恢复后，同一 daemon 会先将 receipt 持久化，再恢复转交。若 receipt 在持久化前因容量上限被逐出或 daemon 重启而丢失，原 reservation 仍为 unknown，无法自动恢复转交；返回给调用方的已知 ID 继续可用于检查产物，但不能用它补登记创建证明或盲目重建。

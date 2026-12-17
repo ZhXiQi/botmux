@@ -104,6 +104,15 @@ export const CARD_PREFIX_ROUTES: readonly CardPrefixRoute[] = [
   dashboardRoute('dash_schedules_', async () => (await import('./schedules-card.js')).handleSchedulesCardAction),
   // `/dashboard groups`
   dashboardRoute('dash_groups_', async () => (await import('./groups-card.js')).handleGroupsCardAction),
+  // Local Feishu user OAuth cards authenticate the verified operator against
+  // the exact state/message binding inside the card service, not canOperate.
+  {
+    prefix: 'user_oauth_',
+    async handle(data, larkAppId) {
+      const { handleUserAuthorizationCardAction } = await import('../../core/user-authorization-card.js');
+      return handleUserAuthorizationCardAction(data, larkAppId);
+    },
+  },
   // `/issue` Issue Board：权限门（allowedUsers + invoker lock）在 handleIssueCardAction 里，
   // 每次回调都重跑；依赖形态与 dashboard 系不同，所以不走 dashboardRoute。
   {
@@ -293,6 +302,7 @@ export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta
   ['toggle_stream', NO_META],
   ['toggle_display', NO_META],
   ['toggle_keys_panel', NO_META],
+  ['pin_more_actions', { denyToastKey: 'card.action.more_panel_denied' }],
   ['export_text', NO_META],
   ['term_action', NO_META],
   ['refresh_screenshot', NO_META],
@@ -316,6 +326,8 @@ export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta
   ['toggle_substitute', { denyToastKey: 'cmd.substitute.owner_only' }],
   ['quote_confirm', NO_META],
   ['set_reasoning_effort', NO_META],
+  // Claude Code Advisor 下拉框：改的是本会话的持久设置并会原地重载，过 canOperate。
+  ['set_claude_advisor', NO_META],
   // 普通回复卡右下角操作菜单（#1877）：展开菜单与模型选择注入都必须过 canOperate。
   ['reply_card_menu', NO_META],
   ['reply_model_pick', NO_META],

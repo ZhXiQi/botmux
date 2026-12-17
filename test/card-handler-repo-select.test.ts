@@ -184,6 +184,7 @@ import { getBot } from '../src/bot-registry.js';
 import { createSession, closeSession, updateSession } from '../src/services/session-store.js';
 import { createRepoWorktree, pushWorktreeBranch, removeRepoWorktree, restoreDeletedWorktree } from '../src/services/git-worktree.js';
 import { maybeCreateDefaultWorktree, AutoWorktreeFailClosedError } from '../src/services/default-worktree.js';
+import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
 import { applyConfigField } from '../src/services/bot-config-store.js';
 import { deleteMessage } from '../src/im/lark/client.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
@@ -495,6 +496,29 @@ describe('repo select card — plain switch', () => {
     expect(ds.session.initialUserTurnPending).toBeUndefined();
   });
 
+  it('settles a selected opening only after the repo-card fork accepts it', async () => {
+    const ds = makeDs({
+      hasHistory: false,
+      pendingRepo: true,
+      pendingPrompt: 'hello world',
+      pendingTurnId: 'om_initial_turn',
+      worker: null,
+    });
+    ds.session.initialUserTurnPending = true;
+    const { deps } = makeDeps(ds);
+
+    vi.mocked(forkWorker).mockReturnValueOnce(false);
+    await handleCardAction(makeSelectEvent('repo_switch', '/repos/alpha'), deps, APP_ID);
+    expect(ds.session.initialUserTurnPending).toBe(true);
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.pendingPrompt).toBe('hello world');
+
+    await handleCardAction(makeSelectEvent('repo_switch', '/repos/alpha'), deps, APP_ID);
+    expect(ds.session.initialUserTurnPending).toBeUndefined();
+    expect(ds.pendingRepo).toBe(false);
+    expect(forkWorker).toHaveBeenCalledTimes(2);
+  });
+
   it('uses the selected CLI snapshot when pendingRepo is submitted from the card', async () => {
     const ds = makeDs({
       pendingRepo: true,
@@ -573,6 +597,34 @@ describe('repo select card — plain switch', () => {
     expect(forkWorker).toHaveBeenCalledWith(ds, '', false);
     expect(ds.pendingRawInput).toBe('/goal 发布 onboarding');
     expect(ds.session.initialUserTurnPending).toBeUndefined();
+  });
+
+  it('keeps the raw display text on the buffered follow-up stashed for a raw cold start', async () => {
+    // Regression: the builder's displayText (original user text for OnlyLoops's
+    // [user] echo) was dropped while staging pendingFollowUpInput at the card
+    // commit, so the model received the follow-up but the terminal replay did
+    // not show the original text.
+    const ds = makeDs({
+      pendingRepo: true,
+      pendingPrompt: '',
+      pendingRawInput: '/goal 发布 onboarding',
+      pendingRawTurnId: 'om_goal_first',
+      pendingFollowUps: ['顺手看下 CI'],
+      worker: null,
+    });
+    const { deps } = makeDeps(ds);
+    vi.mocked(buildNewTopicCliInput).mockReturnValueOnce({
+      content: 'mock-prompt',
+      displayText: '顺手看下 CI',
+    } as any);
+
+    await handleCardAction(makeSelectEvent('repo_switch', '/repos/alpha'), deps, APP_ID);
+
+    expect(forkWorker).toHaveBeenCalledWith(ds, '', false);
+    expect(ds.pendingFollowUpInput).toMatchObject({
+      cliInput: 'mock-prompt',
+      displayText: '顺手看下 CI',
+    });
   });
 
   it('mid-session card switch empty-starts the replacement CLI and marks its first turn pending', async () => {
@@ -1407,6 +1459,91 @@ describe('repo select card — worktree open', () => {
     expect(ds.worktreeCreating).toBe(false);
   });
 
+  it('runAutoWorktreeCommit redacts group notices and passes redactPaths when hideLocalAddresses is on (#4961)', async () => {
+    // The group/topic audience is public even for an admin operator: the
+    // fail-closed refusal must not name baseDir or the path-bearing reason, and
+    // the service ctx must carry the redaction decision for its own templates.
+    const restoreResolver = setHideLocalAddressesResolver(() => true);
+    vi.mocked(getBot).mockImplementation(() => ({
+      config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', hideLocalAddresses: true },
+      resolvedAllowedUsers: ['ou_owner'],
+      botName: 'testbot',
+      botOpenId: 'ou_bot',
+    }) as any);
+    try {
+      const ds = makeDs({ pendingRepo: true, pendingPrompt: 'hi', worker: null, chatType: 'group' });
+      const { deps } = makeDeps(ds);
+      const notify = vi.fn();
+      vi.mocked(maybeCreateDefaultWorktree).mockRejectedValueOnce(
+        new AutoWorktreeFailClosedError('fatal: cannot create /repos/alpha-wt/.git: Permission denied'),
+      );
+
+      await runAutoWorktreeCommit({
+        ds,
+        anchor: ROOT_ID,
+        larkAppId: APP_ID,
+        baseDir: '/repos/alpha',
+        operatorOpenId: OWNER,
+        activeSessions: deps.activeSessions,
+        notify,
+      });
+
+      expect(vi.mocked(maybeCreateDefaultWorktree).mock.calls[0]?.[2]).toMatchObject({ redactPaths: true });
+      const notice = notify.mock.calls[0]![0] as string;
+      expect(notice).not.toContain('/repos/alpha');
+      expect(notice).not.toContain('/repos/alpha-wt');
+      expect(notice).toContain('Permission denied');
+    } finally {
+      restoreResolver();
+      vi.mocked(getBot).mockImplementation(() => ({
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' },
+        resolvedAllowedUsers: [],
+        botName: 'testbot',
+        botOpenId: 'ou_bot',
+      }) as any);
+    }
+  });
+
+  it('runAutoWorktreeCommit keeps raw paths for a strict admin in a private chat (#4961)', async () => {
+    const restoreResolver = setHideLocalAddressesResolver(() => true);
+    vi.mocked(getBot).mockImplementation(() => ({
+      config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', hideLocalAddresses: true },
+      resolvedAllowedUsers: [OWNER],
+      botName: 'testbot',
+      botOpenId: 'ou_bot',
+    }) as any);
+    try {
+      const ds = makeDs({ pendingRepo: true, pendingPrompt: 'hi', worker: null, chatType: 'p2p' });
+      const { deps } = makeDeps(ds);
+      const notify = vi.fn();
+      vi.mocked(maybeCreateDefaultWorktree).mockRejectedValueOnce(
+        new AutoWorktreeFailClosedError('默认目录不是 git 仓库（或暂时无法确认）'),
+      );
+
+      await runAutoWorktreeCommit({
+        ds,
+        anchor: ROOT_ID,
+        larkAppId: APP_ID,
+        baseDir: '/repos/alpha',
+        operatorOpenId: OWNER,
+        activeSessions: deps.activeSessions,
+        notify,
+      });
+
+      expect(vi.mocked(maybeCreateDefaultWorktree).mock.calls[0]?.[2]).toMatchObject({ redactPaths: false });
+      const notice = notify.mock.calls[0]![0] as string;
+      expect(notice).toContain('/repos/alpha');
+    } finally {
+      restoreResolver();
+      vi.mocked(getBot).mockImplementation(() => ({
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' },
+        resolvedAllowedUsers: [],
+        botName: 'testbot',
+        botOpenId: 'ou_bot',
+      }) as any);
+    }
+  });
+
   it('runAutoWorktreeCommit fail-closed does NOT close a session whose pendingRepo was consumed mid-build (takeover)', async () => {
     // Same mid-build takeover window as the success-path bail test, but with a
     // FAIL-CLOSED rejection: a notifier adoption consumes pendingRepo and starts
@@ -1979,6 +2116,88 @@ describe('repo select card — worktree open', () => {
     expect(forkWorker).toHaveBeenCalledTimes(1);
   });
 
+  it('redacts the worktree_created path in the repo-card flow for a group when hideLocalAddresses is on (#4961)', async () => {
+    const restoreResolver = setHideLocalAddressesResolver(() => true);
+    vi.mocked(getBot).mockImplementation(() => ({
+      config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', hideLocalAddresses: true },
+      resolvedAllowedUsers: ['ou_owner'],
+      botName: 'testbot',
+      botOpenId: 'ou_bot',
+    }) as any);
+    try {
+      const ds = makeDs({ pendingRepo: true, pendingPrompt: 'hi', worker: null, chatType: 'group' });
+      const { deps, sessionReply } = makeDeps(ds);
+      vi.mocked(createRepoWorktree).mockResolvedValueOnce({
+        path: '/repos/alpha-wt-secret', branch: 'feat/redact', baseRef: 'origin/master',
+      });
+
+      await handleCardAction(makeWorktreeSubmitEvent('feat/redact', ['/repos/alpha']), deps, APP_ID);
+      await vi.waitFor(() => expect(ds.worktreeCreating).toBe(false));
+
+      const replies = sessionReply.mock.calls.map((c: any[]) => String(c[1])).join('\n');
+      expect(replies).not.toContain('/repos/alpha-wt-secret');
+      expect(replies).not.toContain('/repos/alpha');
+      expect(replies).toContain('feat/redact');
+    } finally {
+      restoreResolver();
+      vi.mocked(getBot).mockImplementation(() => ({
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' },
+        resolvedAllowedUsers: [],
+        botName: 'testbot',
+        botOpenId: 'ou_bot',
+      }) as any);
+    }
+  });
+
+  it('scrubs the mid-session closed card on the visible fallback for a thread group (#4961 P1)', async () => {
+    // Positive control: an ACTIVE session (pendingRepo:false) running in an old
+    // worktree. Switching via the wt card closes it and posts a closed card
+    // whose 工作目录 row + resume command carry the old absolute path. The
+    // ephemeral attempt is private to the operator; force its visible reply
+    // callback and assert the card handed to sessionReply is redacted.
+    const restoreResolver = setHideLocalAddressesResolver(() => true);
+    vi.mocked(getBot).mockImplementation(() => ({
+      config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', hideLocalAddresses: true },
+      resolvedAllowedUsers: ['ou_owner'],
+      botName: 'testbot',
+      botOpenId: 'ou_bot',
+    }) as any);
+    vi.mocked(deliverEphemeralOrReply).mockImplementationOnce(
+      async (_ds: unknown, _op: unknown, _content: unknown, _type: unknown, reply?: () => Promise<unknown>) => {
+        await reply?.();
+      },
+    );
+    try {
+      const oldDir = '/data00/secret-old-wt-abc';
+      const ds = makeDs({
+        pendingRepo: false,
+        worker: { killed: false, send: vi.fn() } as any,
+        chatType: 'group',
+        scope: 'thread',
+        workingDir: oldDir,
+      });
+      ds.session.workingDir = oldDir;
+      const { deps, sessionReply } = makeDeps(ds);
+      vi.mocked(createRepoWorktree).mockResolvedValueOnce({
+        path: '/repos/alpha-new-wt', branch: 'wt/new', baseRef: 'origin/master',
+      });
+
+      await handleCardAction(makeWorktreeSubmitEvent('wt/new', ['/repos/alpha']), deps, APP_ID);
+      await vi.waitFor(() => expect(ds.worktreeCreating).toBe(false));
+
+      const allReplies = sessionReply.mock.calls.map(c => String(c[1])).join('\n');
+      expect(allReplies).not.toContain(oldDir);
+    } finally {
+      restoreResolver();
+      vi.mocked(getBot).mockImplementation(() => ({
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' },
+        resolvedAllowedUsers: [],
+        botName: 'testbot',
+        botOpenId: 'ou_bot',
+      }) as any);
+    }
+  });
+
   it('reads official form multi-select values from action.form_value and creates all selected repos', async () => {
     const ds = makeDs({ pendingRepo: true, pendingPrompt: 'hi', worker: null });
     const { deps } = makeDeps(ds);
@@ -2388,6 +2607,55 @@ describe('auto-worktree detached commit admission', () => {
     for (const call of notify.mock.calls) expect(String(call[0])).not.toContain('/tw');
   });
 
+  it('redacts a space-containing baseDir in the force plain-Error outer notice (Kimi R4 P2-1)', async () => {
+    const restoreResolver = setHideLocalAddressesResolver(() => true);
+    vi.mocked(getBot).mockImplementation(() => ({
+      config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', hideLocalAddresses: true },
+      resolvedAllowedUsers: ['ou_owner'],
+      botName: 'testbot',
+      botOpenId: 'ou_bot',
+    }) as any);
+    try {
+      const baseDir = '/data00/My Secret Dir';
+      const ds = makeDs({ pendingRepo: true, pendingPrompt: 'delayed first turn', worker: null, chatType: 'group' });
+      const { deps } = makeDeps(ds);
+      const notify = vi.fn();
+      // A plain (non-WorktreePathError) git error that names the baseDir verbatim.
+      vi.mocked(maybeCreateDefaultWorktree).mockRejectedValueOnce(new Error(`git failed at ${baseDir}`));
+
+      await runAutoWorktreeCommit({
+        ds,
+        anchor: ROOT_ID,
+        larkAppId: APP_ID,
+        baseDir,
+        prompt: 'delayed first turn',
+        activeSessions: deps.activeSessions,
+        notify,
+        force: true,
+      });
+
+      // The first notice is the worktree_failed receipt; the second is the
+      // generic /repo recovery hint (which legitimately contains "/repo").
+      const failedNotice = String(notify.mock.calls[0]![0]);
+      expect(failedNotice).toContain('git failed at');
+      expect(failedNotice).not.toContain(baseDir);
+      // Whitespace truncation must not leave any tail segment of the path.
+      expect(failedNotice).not.toContain('Secret');
+      expect(failedNotice).not.toContain('Dir');
+      expect(failedNotice).not.toMatch(/My Secret/);
+      // The recovery hint stays readable.
+      expect(notify.mock.calls.map(c => String(c[0])).join('\n')).toContain('/repo');
+    } finally {
+      restoreResolver();
+      vi.mocked(getBot).mockImplementation(() => ({
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' },
+        resolvedAllowedUsers: [],
+        botName: 'testbot',
+        botOpenId: 'ou_bot',
+      }) as any);
+    }
+  });
+
   it('holds the delayed commit/fork behind a same-bot mutation after the caller lease ended', async () => {
     const ds = makeDs({
       pendingRepo: true,
@@ -2600,6 +2868,36 @@ describe('repo select card — working-directory recovery', () => {
     expect(ds.session.workingDir).toBe(GONE);
     expect(ds.worktreeCreating).toBe(false);
     expect(repliedText(sessionReply)).toContain('wt/review-pr-1809');
+  });
+
+  it('redacts the rebuild success/failure receipts for a group when hideLocalAddresses is on (#4961)', async () => {
+    const restoreResolver = setHideLocalAddressesResolver(() => true);
+    vi.mocked(getBot).mockImplementation(() => ({
+      config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', hideLocalAddresses: true },
+      resolvedAllowedUsers: ['ou_owner'],
+      botName: 'testbot',
+      botOpenId: 'ou_bot',
+    }) as any);
+    try {
+      const ds = makeRecoveryDs();
+      const { deps, sessionReply } = makeDeps(ds);
+      vi.mocked(restoreDeletedWorktree).mockResolvedValue({ path: GONE, branch: 'wt/review-pr-1809', baseRef: 'wt/review-pr-1809' });
+
+      await handleCardAction(makeRebuildEvent(), deps, APP_ID);
+      await vi.waitFor(() => expect(ds.workingDirRecovery).toBeUndefined());
+
+      const okText = repliedText(sessionReply);
+      expect(okText).not.toContain(GONE);
+      expect(okText).toContain('wt/review-pr-1809');
+    } finally {
+      restoreResolver();
+      vi.mocked(getBot).mockImplementation(() => ({
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' },
+        resolvedAllowedUsers: [],
+        botName: 'testbot',
+        botOpenId: 'ou_bot',
+      }) as any);
+    }
   });
 
   it('a failed rebuild says why and leaves the card usable', async () => {

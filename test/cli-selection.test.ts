@@ -422,6 +422,15 @@ describe('rewriteAidenCodexArgs', () => {
     }
   });
 
+  it('extracts the cwd trust override for the real Codex shim', () => {
+    const value = 'projects={"/repo with spaces"={trust_level="trusted"}}';
+    expect(rewriteAidenCodexArgs(['-c', value, '-C', '/repo with spaces'])).toEqual({
+      reasoningEffort: undefined,
+      shellConfigs: [value],
+      forwardedArgs: ['-C', '/repo with spaces'],
+    });
+  });
+
   it.each([
     'service_tier="bogus"',      // not a botmux-emitted tier
     'service_tier=priority',      // wrong shape (unquoted)
@@ -860,6 +869,41 @@ describe('buildWrappedLaunch', () => {
       const out = buildWrappedLaunch('ttadk claude', [], (b) => `/abs/${b}`, { ttadkModel: 'glm-5' });
       expect(out.bin).toBe('/abs/ttadk');
     });
+
+    it('uses --default-model when ttadkUseDefaultModelFlag is true and no explicit model is set', () => {
+      const out = buildWrappedLaunch('ttadk codex', ['--resume', 'cid'], (b) => b, {
+        ttadkUseDefaultModelFlag: true,
+      });
+      expect(out.args).toEqual(['codex', '--default-model', '--skip-check', '--resume', 'cid']);
+
+      const blank = buildWrappedLaunch('ttadk claude', ['--x'], (b) => b, {
+        ttadkModel: '   ',
+        ttadkUseDefaultModelFlag: true,
+      });
+      expect(blank.args).toEqual(['claude', '--default-model', '--skip-check', '--x']);
+    });
+
+    it('keeps explicit -m even when ttadkUseDefaultModelFlag is true, and skips both for CoCo', () => {
+      const explicit = buildWrappedLaunch('ttadk codex', ['--resume', 'cid'], (b) => b, {
+        ttadkModel: 'gpt-5.4',
+        ttadkUseDefaultModelFlag: true,
+      });
+      expect(explicit.args).toEqual(['codex', '-m', 'gpt-5.4', '--skip-check', '--resume', 'cid']);
+
+      const coco = buildWrappedLaunch('ttadk coco', ['--session-id', 'sid'], (b) => b, {
+        ttadkUseDefaultModelFlag: true,
+      });
+      expect(coco.args).toEqual(['coco', '--skip-check', '--session-id', 'sid']);
+    });
+
+    it('decorateResumeForWrapper honors ttadkUseDefaultModelFlag when model is unset', () => {
+      expect(decorateResumeForWrapper('codex resume cid', 'ttadk codex', { ttadkUseDefaultModelFlag: true }))
+        .toBe('ttadk codex --default-model --skip-check resume cid');
+      expect(decorateResumeForWrapper('codex resume cid', 'ttadk codex', {
+        ttadkModel: 'gpt-5.4',
+        ttadkUseDefaultModelFlag: true,
+      })).toBe('ttadk codex -m gpt-5.4 --skip-check resume cid');
+    });
   });
 });
 
@@ -896,11 +940,20 @@ describe('codex adapter × aiden wrapper (regression for commit 10d3e61)', () =>
     expect(out.args).toContain('--no-alt-screen');
   });
 
-  it('aiden x codex strips the cwd trust preseed -c (aiden rejects passthrough config)', () => {
+  it('aiden x codex transports the cwd trust preseed through the real-Codex shim', () => {
     const args = codex.buildArgs({ sessionId: 'sess-4', resume: false, workingDir: '/repo' });
     expect(args.join(' ')).toContain('projects={"/repo"={trust_level="trusted"}}');
-    const out = buildWrappedLaunch('aiden x codex', args);
+    const written: string[][] = [];
+    const out = buildWrappedLaunch('aiden x codex', args, bin => `/resolved/${bin}`, {
+      aidenCodexShimDir: '/botmux/shim',
+      writeAidenShellConfigs: configs => {
+        written.push([...configs]);
+        return '/botmux/shim/shell-configs';
+      },
+    });
     expect(out.args.some(a => a.startsWith('projects='))).toBe(false);
+    expect(written.flat()).toContain('projects={"/repo"={trust_level="trusted"}}');
+    expect(out.env).toMatchObject({ BOTMUX_AIDEN_CODEX_SHELL_CONFIG_FILE: '/botmux/shim/shell-configs' });
   });
 
   // Cross-CLI guard: any aiden `aiden x <cli>` wrapper must drop a botmux-injected

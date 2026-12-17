@@ -5,8 +5,8 @@
 // restart, so user-visible activity time must also be persisted on Session.
 import * as sessionStore from '../services/session-store.js';
 import { dashboardEventBus } from './dashboard-events.js';
-import { composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive, setDashboardRestoreFailure } from './dashboard-rows.js';
-import { buildSessionMessagePreview } from './session-message-preview.js';
+import { type DashboardRowOptions, composeRowFromActive, composeRowFromClosed, composeRowFromPersistedActive, setDashboardRestoreFailure } from './dashboard-rows.js';
+import { buildSessionMessagePreview, CLEARED_SESSION_MESSAGE_PREVIEW } from './session-message-preview.js';
 import { holdLastTurnThrough, isMaintenanceTurnId, turnStartedAt } from './turn-outcome.js';
 import type { DaemonSession } from './types.js';
 import { sessionWaiting } from './session-waiting.js';
@@ -106,13 +106,7 @@ export function publishClosedSessionPatch(
         closedAt: closedAt ?? Date.now(),
         restoreFailed: null,
         ...extraPatch,
-        previewUserText: null,
-        previewBotText: null,
-        previewUserFullText: null,
-        previewBotFullText: null,
-        previewUserAt: null,
-        previewBotAt: null,
-        previewBotState: null,
+        ...CLEARED_SESSION_MESSAGE_PREVIEW,
         queuedActivationPending: null,
         queuedActivationTailCount: null,
       },
@@ -211,6 +205,7 @@ export function publishAttentionPatch(ds: DaemonSession): void {
               ...(ds.agentAttention.source ? { source: ds.agentAttention.source } : {}),
             }
           : null,
+        ...(ds.session.turnDeliveryBlocks ? { turnDeliveryBlocks: ds.session.turnDeliveryBlocks } : {}),
       },
     },
   });
@@ -250,11 +245,11 @@ export function clearAgentAttention(ds: DaemonSession): boolean {
   return true;
 }
 
-export function announceSessionRow(ds: DaemonSession): void {
+export function announceSessionRow(ds: DaemonSession, opts?: DashboardRowOptions): void {
   setDashboardRestoreFailure(ds.session.sessionId, false);
   dashboardEventBus.publish({
     type: 'session.spawned',
-    body: { session: composeRowFromActive(ds) },
+    body: { session: composeRowFromActive(ds, opts) },
   });
 }
 

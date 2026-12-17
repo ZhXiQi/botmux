@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -58,7 +58,7 @@ function runCli(args: string[], env: NodeJS.ProcessEnv): Promise<{
 const replyCaptureFixture = join(__dirname, 'fixtures', 'send-reply-card-capture.ts');
 
 /** Run `botmux send` through the real CLI with Lark HTTP captured (no network). */
-function runCapturedSend(args: string[], session: Record<string, unknown>, turnId = 'om_turn_capture') {
+function runCapturedSend(args: string[], session: Record<string, unknown>, turnId = 'om_turn_capture', botConfig = {}, peerBot?: 'resolved' | 'unresolved', extraEnv: NodeJS.ProcessEnv = {}) {
   const root = mkdtempSync(join(tmpdir(), 'botmux-send-capture-'));
   const dataDir = join(root, 'data');
   try {
@@ -66,7 +66,17 @@ function runCapturedSend(args: string[], session: Record<string, unknown>, turnI
     writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: 'sid_capture', turnId }));
     writeFileSync(join(root, 'bots.json'), JSON.stringify([{
       larkAppId: 'cli_test', larkAppSecret: 'test-secret', cliId: 'codex', replyCardMode: 'legacy',
+      ...botConfig,
     }]));
+    if (peerBot) {
+      writeFileSync(join(dataDir, 'bots-info.json'), JSON.stringify([
+        { larkAppId: 'cli_test', botName: 'Self', cliId: 'codex' },
+        { larkAppId: 'cli_peer', botName: 'Peer', cliId: 'pi' },
+      ]));
+      writeFileSync(join(dataDir, 'bot-openids-cli_test.json'), JSON.stringify(
+        peerBot === 'resolved' ? { Peer: 'ou_peer_0123456789abcdef' } : {},
+      ));
+    }
     seedPersistedSessionRows(dataDir, 'cli_test', { sid_capture: {
       sessionId: 'sid_capture', status: 'active', cliId: 'codex', larkAppId: 'cli_test',
       chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
@@ -79,12 +89,17 @@ function runCapturedSend(args: string[], session: Record<string, unknown>, turnI
       env: {
         PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
         BOTMUX_SESSION_ID: 'sid_capture', BOTMUX_TURN_ID: turnId, BOTMUX_LARK_APP_ID: 'cli_test',
+        ...extraEnv,
       },
     });
     const requests = String(result.stdout).split('\n')
       .filter(line => line.startsWith('CAPTURE_REPLY='))
       .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
-    return { status: result.status, stderr: String(result.stderr), requests };
+    const followPath = join(dataDir, '.dashboard-secret.cross-chat-follow-thread', 'sid_capture.jsonl');
+    const followBindings = existsSync(followPath)
+      ? readFileSync(followPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      : [];
+    return { status: result.status, stderr: String(result.stderr), requests, followBindings };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -154,6 +169,214 @@ describe('cmdSend hook context wiring', () => {
       expect(result.status).toBe(2);
       expect(result.requests).toEqual([]);
     }
+  }, 40_000);
+
+  it.each([
+    { turnId: 'om_turn_a', expected: ['ou_requester_a'], footerEnabled: true, expectedStatus: 0 },
+    { turnId: 'om_turn_b', expected: ['ou_requester_b'], footerEnabled: false, expectedStatus: 0 },
+    { turnId: 'om_silent', expected: [], footerEnabled: true, expectedStatus: 0 },
+    { turnId: 'om_unknown', expected: [], footerEnabled: true, expectedStatus: 2 },
+    { turnId: 'om_bot', expected: [], footerEnabled: true, expectedStatus: 2 },
+    { turnId: 'om_missing', expected: [], footerEnabled: true, expectedStatus: 2 },
+  ])('defaults the final group reply to the requester of $turnId only with unique human proof', ({ turnId, expected, footerEnabled, expectedStatus }) => {
+    const flags = turnId === 'om_silent' ? ['--no-mention'] : [];
+    const result = runCapturedSend(['--response-kind', 'final', ...flags, 'answer'], {
+      scope: footerEnabled ? 'chat' : 'thread', ownerOpenId: 'ou_owner', lastCallerOpenId: 'ou_newer',
+      quoteTargetId: 'om_newer', quoteTargetSenderOpenId: 'ou_newer',
+      turnReplyContexts: {
+        om_turn_a: {
+          requesterOpenId: 'ou_requester_a', requesterIsBot: false,
+          quoteTargetId: 'om_quoted', replyTargetSenderOpenId: 'ou_quoted',
+        },
+        om_turn_b: { requesterOpenId: 'ou_requester_b', requesterIsBot: false },
+        om_silent: { requesterOpenId: 'ou_silent', requesterIsBot: false },
+        om_unknown: { requesterOpenId: 'ou_unknown' },
+        om_bot: { requesterOpenId: 'ou_bot', requesterIsBot: true },
+      },
+    }, turnId, { replyFooterEnabled: footerEnabled });
+
+    expect(result.status, result.stderr).toBe(expectedStatus);
+    if (expectedStatus === 2) {
+      expect(result.requests).toEqual([]);
+      return;
+    }
+    expect(result.requests).toHaveLength(1);
+    const card = result.requests[0].body.content as string;
+    expect([...card.matchAll(/<at id=(ou_\w+)><\/at>/g)].map(match => match[1])).toEqual(expected);
+    if (!footerEnabled) expect(card).not.toContain('botmux_reply_footer');
+  }, 40_000);
+
+  it.each([
+    { name: 'native @all in text', args: ['<at id=all></at> 完成'] },
+    { name: 'native @all in a custom card', args: ['--card-json', JSON.stringify({
+      schema: '2.0', config: { update_multi: true },
+      header: { template: 'blue', title: { tag: 'plain_text', content: 'Answer' } },
+      body: { elements: [{ tag: 'markdown', content: '<at id=all></at> 完成' }] },
+    })] },
+    { name: 'a resolved prose bot', args: ['@Peer 请处理'], peerBot: 'resolved' },
+    { name: 'an unresolved prose bot', args: ['@Peer 请处理'], peerBot: 'unresolved' },
+  ] as const)('keeps the explicit mention gate for $name', ({ args, peerBot }) => {
+    const result = runCapturedSend(['--response-kind', 'final', ...args], {
+      scope: 'chat', ownerOpenId: 'ou_owner', replyTargets: {},
+      turnReplyContexts: { om_turn_a: { requesterOpenId: 'ou_requester_a', requesterIsBot: false } },
+    }, 'om_turn_a', {}, peerBot);
+
+    expect(result.status, result.stderr).toBe(2);
+    expect(result.requests).toEqual([]);
+  }, 40_000);
+
+  it.each([
+    { name: 'requester-only feedback', feedback: true, expectedStatus: 2 },
+    { name: 'no feedback control', feedback: false, expectedStatus: 0 },
+  ])('never borrows the owner or quoted author with the mention gate disabled: $name', ({ feedback, expectedStatus }) => {
+    const result = runCapturedSend(['--response-kind', 'final', 'answer'], {
+      scope: 'chat', ownerOpenId: 'ou_owner', lastCallerOpenId: 'ou_latest_c',
+      quoteTargetId: 'om_latest_c', quoteTargetSenderOpenId: 'ou_latest_c', replyTargets: {},
+      turnReplyContexts: { om_turn_a: {
+        requesterOpenId: 'ou_unknown', quoteTargetId: 'om_quoted_b', replyTargetSenderOpenId: 'ou_quoted_b',
+      } },
+    }, 'om_turn_a', { feedback: { enabled: feedback, audience: 'requester' } }, undefined,
+    { BOTMUX_REQUIRE_MENTION_DECISION: 'false' });
+
+    expect(result.status, result.stderr).toBe(expectedStatus);
+    if (expectedStatus === 2) {
+      expect(result.requests).toEqual([]);
+      return;
+    }
+    expect(result.requests).toHaveLength(1);
+    expect(result.requests[0].body.content).not.toContain('<at id=');
+  }, 40_000);
+
+  it('does not replace an unresolved prose bot with a default requester mention when the gate is disabled', () => {
+    const result = runCapturedSend(['--response-kind', 'final', '@Peer 请处理'], {
+      scope: 'chat', ownerOpenId: 'ou_owner', replyTargets: {},
+      turnReplyContexts: { om_turn_a: { requesterOpenId: 'ou_requester_a', requesterIsBot: false } },
+    }, 'om_turn_a', {}, 'unresolved', { BOTMUX_REQUIRE_MENTION_DECISION: 'false' });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.requests).toHaveLength(1);
+    expect(result.requests[0].body.content).not.toContain('<at id=');
+  }, 40_000);
+
+  it.each([
+    { name: 'default recipient', flags: [], expected: ['ou_requester'] },
+    { name: 'mention-back with multiple participants', flags: ['--mention-back'], expected: ['ou_requester'] },
+    { name: 'an explicit final', flags: ['--mention-back'], expected: ['ou_requester'], final: true },
+    { name: 'explicit recipient', flags: ['--mention', 'ou_0123456789abcdef0123456789abcdef'], expected: ['ou_0123456789abcdef0123456789abcdef'] },
+    { name: 'explicit silence', flags: ['--no-mention'], expected: [] },
+    { name: 'only the durable requester survives', flags: [], expected: ['ou_requester'], pruned: true },
+    { name: 'missing requester', flags: [], expected: [], pruned: true, missing: true },
+    { name: 'a bot does not receive a default wakeup', flags: [], expected: [], pruned: true, bot: true },
+    { name: 'an unknown requester stays silent', flags: [], expected: [], pruned: true, unknown: true },
+    { name: 'unrelated topic requires a mention decision', flags: [], expected: [], unrelated: true },
+  ])('addresses a followed-thread reply with $name', ({ flags, expected, pruned, missing, bot, unknown, unrelated, final }) => {
+    const crossChatOrigin = { sourceChatId: 'oc_test', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed' };
+    const result = runCapturedSend([
+      '--chat-id', 'oc_followed', '--into', unrelated ? 'om_unrelated' : 'om_followed',
+      '--response-kind', final ? 'final' : 'progress', ...flags, 'answer',
+    ], {
+      ownerOpenId: 'ou_owner', quoteTargetId: 'om_newer', quoteTargetSenderOpenId: 'ou_newer',
+      turnReplyContexts: { om_turn_a: {
+        target: { mode: 'thread', rootMessageId: 'om_root' }, crossChatOrigin,
+        ...(pruned && !missing ? {
+          requesterOpenId: 'ou_requester', ...(unknown ? {} : { requesterIsBot: bot === true }),
+        } : {}),
+      } },
+      replyTargets: pruned ? {} : { om_turn_a: {
+        updatedAt: new Date().toISOString(), crossChatOrigin, senderOpenId: 'ou_requester',
+        participants: [{ openId: 'ou_requester', isBot: false }, { openId: 'ou_other', isBot: false }],
+      } },
+    }, 'om_turn_a', { replyFooterEnabled: false });
+
+    if (unrelated) {
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.requests).toEqual([]);
+      return;
+    }
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.requests).toHaveLength(1);
+    expect(result.requests[0].path).toContain('/messages/om_followed/reply');
+    const card = result.requests[0].body.content as string;
+    expect([...card.matchAll(/<at id=(ou_\w+)><\/at>/g)].map(match => match[1])).toEqual(expected);
+    expect(card).not.toContain('botmux_reply_footer');
+    if (unknown) expect(result.stderr).toContain('om_turn_a');
+  }, 40_000);
+
+  it.each([
+    { name: 'confirmed human', isBot: false, expected: ['ou_requester'] },
+    { name: 'unknown', isBot: undefined, expected: [] },
+    { name: 'bot', isBot: true, expected: [] },
+  ])('keeps the enabled-footer default mention policy exact for $name', ({ isBot, expected }) => {
+    const crossChatOrigin = { sourceChatId: 'oc_test', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed' };
+    const result = runCapturedSend([
+      '--chat-id', 'oc_followed', '--into', 'om_followed', '--response-kind', 'progress', 'answer',
+    ], {
+      ownerOpenId: 'ou_owner', quoteTargetId: 'om_newer', quoteTargetSenderOpenId: 'ou_newer',
+      turnReplyContexts: { om_turn_a: {
+        target: { mode: 'thread', rootMessageId: 'om_root' }, crossChatOrigin,
+        requesterOpenId: 'ou_requester', ...(isBot === undefined ? {} : { requesterIsBot: isBot }),
+      } },
+      replyTargets: {},
+    }, 'om_turn_a');
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.requests).toHaveLength(1);
+    const card = result.requests[0].body.content as string;
+    expect([...card.matchAll(/<at id=(ou_\w+)><\/at>/g)].map(match => match[1])).toEqual(expected);
+    const footer = JSON.parse(card).body.elements.find((element: any) => element.element_id === 'botmux_reply_footer');
+    if (expected.length) expect(footer?.content).toContain('<at id=ou_requester></at>');
+    if (isBot === undefined) expect(result.stderr).toContain('om_turn_a');
+  }, 40_000);
+
+  it('persists same-chat --top-level follow binding only when --follow-thread-at is passed and supports replying with --into alone', () => {
+    // Without --follow-thread-at: same-chat --top-level does not write a host follow binding.
+    const plainTopLevel = runCapturedSend(
+      ['--top-level', '--no-mention', 'broadcast'],
+      {},
+      'om_turn_a',
+    );
+    expect(plainTopLevel.status, plainTopLevel.stderr).toBe(0);
+    expect(plainTopLevel.followBindings).toEqual([]);
+
+    // With --follow-thread-at: same-chat --top-level writes an 'at' host follow binding.
+    const followedTopLevel = runCapturedSend(
+      ['--chat-id', 'oc_test', '--top-level', '--follow-thread-at', '--no-mention', 'mr card'],
+      {},
+      'om_turn_a',
+    );
+    expect(followedTopLevel.status, followedTopLevel.stderr).toBe(0);
+    expect(followedTopLevel.followBindings).toEqual([
+      expect.objectContaining({
+        sessionId: 'sid_capture',
+        deliveryKind: 'detoured_send',
+        messageId: 'om_separate_message',
+        targetChatId: 'oc_test',
+        crossChatFollowThread: 'at',
+        sourceTurnId: 'om_turn_a',
+      }),
+    ]);
+
+    // Replying back to a same-chat followed thread with `--into <root>` (without `--chat-id`)
+    // resolves replyingToFollowedThread and addresses the followed-thread requester.
+    const sameChatOrigin = { sourceChatId: 'oc_test', followedChatId: 'oc_test', followedRootMessageId: 'om_followed' };
+    const reply = runCapturedSend(
+      ['--into', 'om_followed', '--response-kind', 'progress', 'answer'],
+      {
+        ownerOpenId: 'ou_owner', quoteTargetId: 'om_newer', quoteTargetSenderOpenId: 'ou_newer',
+        turnReplyContexts: { om_turn_a: {
+          target: { mode: 'thread', rootMessageId: 'om_root' }, crossChatOrigin: sameChatOrigin,
+          requesterOpenId: 'ou_requester', requesterIsBot: false,
+        } },
+        replyTargets: {},
+      },
+      'om_turn_a',
+      { replyFooterEnabled: false },
+    );
+    expect(reply.status, reply.stderr).toBe(0);
+    expect(reply.requests).toHaveLength(1);
+    expect(reply.requests[0].path).toContain('/messages/om_followed/reply');
+    const card = reply.requests[0].body.content as string;
+    expect([...card.matchAll(/<at id=(ou_\w+)><\/at>/g)].map(match => match[1])).toEqual(['ou_requester']);
   }, 40_000);
 
   it.each(['http_async', 'suppressed'] as const)(

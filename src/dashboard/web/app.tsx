@@ -8,6 +8,7 @@ import type { ReactNode } from 'react';
 import { bootstrap, store } from './store.js';
 import { afterNextPaint } from './deferred-task.js';
 import { runDashboardStartup } from './app-startup.js';
+import { dashboardVersionStatus } from './version-status.js';
 import {
   attentionReason,
   attentionWaitSince,
@@ -20,7 +21,7 @@ import {
   t,
   ui,
 } from './ui.js';
-import { CLOSE_THEME_MENU_EVENT, initThemeMenu, paintThemeMenu } from './theme-menu.js';
+import { initThemeMenu, paintThemeMenu } from './theme-menu.js';
 import { normalizeDashboardLocale, type DashboardLocale } from './i18n.js';
 import { findDashboardRoute, loadOverviewPage } from './dashboard-routes.js';
 import {
@@ -31,8 +32,10 @@ import {
 import { maybeReloadBrowserForStaleRouteChunk } from './stale-chunk-reload.js';
 import { buildBotCards, loadGroupsSnapshot } from './overview.js';
 import { BOT_ONBOARDING_COMPLETED_EVENT, BotOnboardingCreateButton, BotOnboardingDialog, OPEN_BOT_ONBOARDING_EVENT, openBotOnboarding } from './bot-onboarding.js';
+import { normalizeRevertDirectLocation } from './revert-direct-model.js';
 import { startWecomRosterSync, type WecomRosterSync } from './wecom-roster-sync.js';
 import { startDingtalkRosterSync } from './dingtalk-roster-sync.js';
+import { startPluginDashboardSummarySync, type PluginDashboardSummarySync } from './plugin-dashboard-summaries.js';
 import { requestOpenCreateSession } from './create-session-entry.js';
 import { InfoTip } from './dashboard-components.js';
 import { PLUGIN_PINS_CHANGED_EVENT } from './plugin-events.js';
@@ -58,7 +61,8 @@ import {
 import { dashboardLoginHref } from './auth-login.js';
 import { classifyFetchUnauthorized } from './fetch-auth-guard.js';
 import { ToastStack, toast } from './toast.js';
-import { createHashChangeHandler } from './leave-guard.js';
+import { createHashChangeHandler, navigateToHash, shouldForceSameRouteRemount } from './leave-guard.js';
+import { isPageErrorActive } from './page-error-state.js';
 import { ConfirmModalRoot } from './confirm-modal.js';
 import {
   NO_WORKBENCH_CAPABILITIES,
@@ -96,17 +100,12 @@ import { TASK_ROUTING_CHANGED_EVENT } from './task-routing-model.js';
 import { parseWorkflowSidebarHash } from '../../core/workflow-sidebar-link.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
 import type { PalettePageEntry, PaletteShellContext } from './command-palette-sources.js';
+import { TopbarStatusMenu, type TopbarStatusSummary } from './topbar-status-menu.js';
 
 type OwnerAvatar = { avatarUrl: string; name?: string };
-type TopbarAttentionNotice = { count: number; time: string; bot: string; reason: string };
-type TopbarStatusSummary = {
-  working: number;
-  attention: number;
-  idle: number;
-  onlineBots: number;
-  attentionNotice: TopbarAttentionNotice | null;
-};
 type BotmuxUpdateStatus = {
+  /** A later status read was unusable. The retained version is display-only. */
+  readFailed?: boolean;
   current: string;
   latest: string | null;
   versionLookupOk: boolean;
@@ -117,6 +116,7 @@ type BotmuxUpdateStatus = {
   /** Whether /api/update/rollback can actually drive this install. Absent on
    *  older backends; see the fallback where it is consumed. */
   rollbackSupported?: boolean;
+  sourceReleasePending?: boolean;
   updateCommand: string | null;
   node: { version: string; required: number; ok: boolean };
   installs: { entries: Array<{ binPath: string }>; multiple: boolean };
@@ -174,6 +174,7 @@ const AUTH_REPROBE_MS = 10_000;
 /** 企业微信名册同步；每次探明登录态之后告诉它一声（身份降级时清掉企业微信行）。 */
 let wecomRoster: WecomRosterSync | null = null;
 let dingtalkRoster: ReturnType<typeof startDingtalkRosterSync> | null = null;
+let pluginSummaryRoster: PluginDashboardSummarySync | null = null;
 let publicReadOnly = false;
 let activeHash = location.hash || '#/';
 let ownerAvatar: OwnerAvatar | null = null;
@@ -306,6 +307,26 @@ function renderNavAnchor(item: NavItem): React.JSX.Element {
       data-route={item.id}
       className={[navClassName(item), item.plugin ? 'sidebar-plugin-item' : ''].filter(Boolean).join(' ') || undefined}
       title={item.plugin ? labelOf(item) : undefined}
+      onClick={event => {
+        // 停在当前页再点同一菜单项时浏览器不触发 hashchange，壳层不会重新挂载——
+        // 页面一旦异常空白，重复点击同一导航永远恢复不了（#5110）。这里把同路由
+        // 左键点击显式转成一次重挂（仍走过未保存改动的离开确认）。中键/⌘/Ctrl
+        // 等保留浏览器「新开标签页」的默认行为。
+        if (shouldForceSameRouteRemount({
+          defaultPrevented: event.defaultPrevented,
+          button: event.button,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          shiftKey: event.shiftKey,
+          altKey: event.altKey,
+          currentHash: location.hash,
+          href: item.href,
+          pageErrorActive: isPageErrorActive(),
+        })) {
+          event.preventDefault();
+          navigateToHash(item.href);
+        }
+      }}
     >
       {icon(item.icon)}
       <span className="sidebar-nav-label">{labelOf(item)}</span>
@@ -456,36 +477,6 @@ function dashboardStatusSummary(): TopbarStatusSummary {
   };
 }
 
-function TopbarStatusRow(props: { label: string; value: number; hot?: boolean }): React.JSX.Element {
-  return (
-    <div className={`topbar-status-row${props.hot ? ' topbar-status-row-hot' : ''}`}>
-      <span>{props.label}</span>
-      <b className={props.value > 0 ? 'status-count-on' : undefined}>{props.value}</b>
-    </div>
-  );
-}
-
-function TopbarStatusDonut(props: { summary: TopbarStatusSummary }): React.JSX.Element {
-  const { attention, idle, working } = props.summary;
-  const total = working + attention + idle;
-  const background = total === 0
-    ? 'conic-gradient(var(--border) 0 360deg)'
-    : (() => {
-        const workingDeg = (working / total) * 360;
-        const attentionDeg = workingDeg + (attention / total) * 360;
-        return `conic-gradient(var(--accent) 0 ${workingDeg}deg, var(--warning) ${workingDeg}deg ${attentionDeg}deg, var(--success) ${attentionDeg}deg 360deg)`;
-      })();
-  return (
-    <div className="topbar-status-donut-wrap" aria-hidden="true">
-      <div className="topbar-status-donut" style={{ background }} />
-      <div className="topbar-status-donut-center">
-        <b>{total}</b>
-        <span>{t('overview.openSessions')}</span>
-      </div>
-    </div>
-  );
-}
-
 // ── ⌘K 全局搜索 ─────────────────────────────────────────────────────────────
 // 壳层只负责唤起（快捷键 + 顶栏入口）；面板本体是独立 chunk，首次唤起或空闲时预取。
 const PALETTE_MAC = typeof navigator !== 'undefined' && isMacLike(
@@ -539,103 +530,6 @@ function CommandPaletteTrigger(props: { onOpen(): void }): React.JSX.Element {
       <span className="topbar-search-text">{t('palette.triggerPlaceholder')}</span>
       <kbd className="topbar-search-kbd" aria-hidden="true">{shortcut}</kbd>
     </button>
-  );
-}
-
-function closeThemeMenuFromStatus(): void {
-  window.dispatchEvent(new Event(CLOSE_THEME_MENU_EVENT));
-}
-
-function TopbarStatusMenu(props: { summary: TopbarStatusSummary; autoOpen?: boolean }): React.JSX.Element {
-  const { autoOpen = false, summary } = props;
-  const [open, setOpen] = useState(false);
-  const [autoDismissed, setAutoDismissed] = useState(false);
-  const [hoverSuppressed, setHoverSuppressed] = useState(false);
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const autoVisible = autoOpen && !autoDismissed;
-  const visible = open || autoVisible;
-
-  useEffect(() => {
-    if (!autoOpen) setAutoDismissed(false);
-  }, [autoOpen]);
-
-  useEffect(() => {
-    if (!visible) return undefined;
-    const closeOnOutsidePointer = (event: PointerEvent) => {
-      const target = event.target;
-      if (target instanceof Node && rootRef.current?.contains(target)) return;
-      setOpen(false);
-      setAutoDismissed(true);
-    };
-    document.addEventListener('pointerdown', closeOnOutsidePointer);
-    return () => document.removeEventListener('pointerdown', closeOnOutsidePointer);
-  }, [visible]);
-
-  const toggle = () => {
-    closeThemeMenuFromStatus();
-    if (visible) {
-      setOpen(false);
-      setAutoDismissed(true);
-      setHoverSuppressed(true);
-      return;
-    }
-    setHoverSuppressed(false);
-    setOpen(true);
-  };
-
-  return (
-    <div
-      ref={rootRef}
-      className={`topbar-status-menu${autoVisible ? ' topbar-status-auto-open' : ''}${open ? ' is-open' : ''}${hoverSuppressed ? ' suppress-hover' : ''}`}
-      onPointerEnter={closeThemeMenuFromStatus}
-      onPointerLeave={() => setHoverSuppressed(false)}
-      onFocusCapture={closeThemeMenuFromStatus}
-      onBlur={event => {
-        const next = event.relatedTarget;
-        if (!(next instanceof Node) || !event.currentTarget.contains(next)) setOpen(false);
-      }}
-      onKeyDown={event => {
-        if (event.key !== 'Escape') return;
-        setOpen(false);
-        setAutoDismissed(true);
-        setHoverSuppressed(true);
-        (event.currentTarget.querySelector('#status') as HTMLButtonElement | null)?.focus();
-      }}
-    >
-      <button
-        type="button"
-        id="status"
-        className="connection-status"
-        aria-haspopup="true"
-        aria-expanded={visible}
-        onClick={toggle}
-      >
-        {t('overview.sessionOverview')}
-      </button>
-      <div className="topbar-status-pop">
-        {summary.attentionNotice ? (
-          <a className="topbar-attention-notice" href="#/sessions">
-            <span className="topbar-attention-dot" aria-hidden="true" />
-            <span className="topbar-attention-copy">
-              <b>{t('strip.pending', { count: summary.attentionNotice.count })}</b>
-              <small>{t('strip.longestCompact', {
-                time: summary.attentionNotice.time,
-                bot: summary.attentionNotice.bot,
-                reason: summary.attentionNotice.reason,
-              })}</small>
-            </span>
-            <span className="topbar-attention-action">{t('strip.handle')}</span>
-          </a>
-        ) : null}
-        <div className="topbar-status-list">
-          <TopbarStatusRow label={t('overview.workingSessions')} value={summary.working} />
-          <TopbarStatusRow label={t('overview.idleSessions')} value={summary.idle} />
-          <TopbarStatusRow label={t('overview.attention')} value={summary.attention} hot={summary.attention > 0} />
-          <TopbarStatusRow label={t('overview.onlineBots')} value={summary.onlineBots} />
-        </div>
-        <TopbarStatusDonut summary={summary} />
-      </div>
-    </div>
   );
 }
 
@@ -725,7 +619,8 @@ function TopbarVersionControl(props: {
   const [binaryStatus, setBinaryStatus] = useState<BinaryUpdateStatus | null>(null);
   const [observeKind, setObserveKind] = useState<OtherUpdateState | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [lastRefreshFailed, setRefreshFailed] = useState(false);
+  const refreshFailed = lastRefreshFailed || status?.readFailed === true;
   const [errorDetail, setErrorDetail] = useState('');
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackLoaded, setRollbackLoaded] = useState(false);
@@ -764,6 +659,12 @@ function TopbarVersionControl(props: {
   };
 
   useEffect(() => {
+    // 共享版本状态被设置页或后台读取刷新时 current/latest 可能变化；若此刻本
+    // 弹层的更新/回滚仍在进行（POST 未结算或正在 observe/reconnect），这不是
+    // 动作结束信号，不能清空 in-flight、停轮询、回到 idle——否则进度环消失、
+    // 主按钮提前恢复而更新 POST 仍在跑。动作自身的收尾与 reconnect 负责状态
+    // 切换；只有没有进行中动作时才响应版本变化做整体重置。
+    if (actionInFlightRef.current) return;
     actionInFlightRef.current = false;
     observingRef.current = false;
     stopPollingRef.current?.();
@@ -884,9 +785,10 @@ function TopbarVersionControl(props: {
   const behind = status.behind && !!status.latest;
   const unknown = !status.latest;
   const mirrorFallback = status.latestSource === 'configured-fallback';
-  const automatic = behind && status.updateSupported && !status.localDevInstall && status.node.ok;
+  const restartPending = status.sourceReleasePending === true;
+  const automatic = behind && !restartPending && status.updateSupported && !status.localDevInstall && status.node.ok;
   // Older backends omit rollbackSupported; retain their update capability fallback.
-  const rollbackSupported = (status.rollbackSupported ?? status.updateSupported)
+  const rollbackSupported = !restartPending && (status.rollbackSupported ?? status.updateSupported)
     && !status.localDevInstall && status.node.ok;
   const busy = phase === 'updating' || phase === 'restarting';
   // Progress-ring geometry. R=20 → circumference C; the arc fills clockwise
@@ -995,7 +897,7 @@ function TopbarVersionControl(props: {
   };
 
   const run = async () => {
-    if (!behind) return;
+    if (!behind && !restartPending) return;
     if (!automatic) {
       setOpen(false);
       location.hash = '#/settings';
@@ -1032,7 +934,9 @@ function TopbarVersionControl(props: {
         setPhase('idle');
         setProgress(0);
         setBinaryStatus(null);
-        setRefreshFailed(!await props.onRefresh());
+        // 失败提示以共享快照为准（readFailed / versionLookupOk）；不能用本次
+        // promise 的成败直接置位——它可能已是被更新请求取代的旧代结果。
+        await props.onRefresh();
         return;
       }
       if (!result.restarted) {
@@ -1130,9 +1034,11 @@ function TopbarVersionControl(props: {
     setRefreshing(true);
     setRefreshFailed(false);
     try {
-      const statusOk = await props.onRefresh();
+      // 只等本次读取结束以停止转圈；失败提示由共享快照（readFailed /
+      // versionLookupOk）派生。不能用本次 promise 的成败直接置位——本次可能
+      // 已是被更新请求取代的旧代，旧失败会短暂盖掉更新代的成功（P2-1 同源）。
+      await props.onRefresh();
       if (rollbackOpen) await loadRollbackVersions(true);
-      setRefreshFailed(!statusOk);
     } finally {
       setRefreshing(false);
     }
@@ -1156,7 +1062,9 @@ function TopbarVersionControl(props: {
         ? activeRollback
           ? t('update.rollbackFailed', { detail: errorDetail })
           : t('update.updateFailed', { detail: errorDetail })
-        : refreshFailed
+        : restartPending
+          ? t('update.source_release_restart_required')
+          : refreshFailed
           ? t('update.topbarRefreshFailed')
           : behind
           ? automatic
@@ -1169,15 +1077,20 @@ function TopbarVersionControl(props: {
               ? t('update.mirrorUpToDate')
               : t('update.upToDate')
             : t('update.checkUnavailable');
-  const action = !automatic
+  const action = restartPending
+    ? t('update.topbarRestartSettings')
+    : !automatic
     ? t('update.topbarReview')
     : phase === 'error'
       ? t('update.topbarRetry')
       : phase === 'idle'
         ? t('update.topbarAction')
         : t('update.topbarWorking');
-  const versionSignal = phase === 'error' || (refreshFailed && unknown)
+  const messageIsError = phase === 'error' || (refreshFailed && !restartPending);
+  const versionSignal = phase === 'error' || (refreshFailed && unknown && !restartPending)
     ? { className: 'is-error', symbol: '!' }
+    : restartPending
+      ? { className: 'has-update', symbol: '↻' }
     : behind
       ? { className: 'has-update', symbol: '↑' }
       : unknown
@@ -1189,7 +1102,7 @@ function TopbarVersionControl(props: {
       <button
         ref={triggerRef}
         type="button"
-        className={`dashboard-version-chip${behind ? ' has-update' : ''}${unknown ? ' is-unknown' : ''}${phase === 'error' ? ' is-error' : ''}`}
+        className={`dashboard-version-chip${behind || restartPending ? ' has-update' : ''}${unknown && !restartPending ? ' is-unknown' : ''}${phase === 'error' ? ' is-error' : ''}`}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`${currentVersion}. ${message}`}
@@ -1269,10 +1182,13 @@ function TopbarVersionControl(props: {
               )}
             </div>
             <p
-              className={`dashboard-version-message${phase === 'error' || refreshFailed ? ' is-error' : ''}`}
-              role={phase === 'error' || refreshFailed ? 'alert' : 'status'}
+              className={`dashboard-version-message${messageIsError ? ' is-error' : ''}`}
+              role={messageIsError ? 'alert' : 'status'}
               aria-live="polite"
             >{message}</p>
+            {restartPending && refreshFailed && phase === 'idle' ? (
+              <p className="dashboard-version-message is-error" role="alert">{t('update.topbarRefreshFailed')}</p>
+            ) : null}
             {status.runningDaemonRestartHint ? (
               <p className="dashboard-version-message" role="status">{status.runningDaemonRestartHint}</p>
             ) : null}
@@ -1392,7 +1308,7 @@ function TopbarVersionControl(props: {
               </details>
             ) : null}
           </div>
-          {behind && !rollbackOpen && !activeRollback ? (
+          {restartPending || (behind && !rollbackOpen && !activeRollback) ? (
             <footer className="dashboard-version-popover-actions">
               <button type="button" className="dashboard-version-secondary" onClick={() => setOpen(false)}>
                 {busy ? t('update.topbarClose') : t('update.topbarLater')}
@@ -1423,9 +1339,6 @@ function DashboardShell(): React.JSX.Element {
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [botOnboardingOpen, setBotOnboardingOpen] = useState(false);
   const [authExpiredOpen, setAuthExpiredOpen] = useState(false);
-  const [statusAutoOpen, setStatusAutoOpen] = useState(false);
-  const previousAttentionRef = useRef(statusSummary.attention);
-  const statusAutoOpenTimerRef = useRef<number | null>(null);
   // 每次唤起 seq+1 作为面板的 key：重新挂载 = 查询 / 分类 / 选中项从零开始。
   const [palette, setPalette] = useState<{ open: boolean; seq: number }>({ open: false, seq: 0 });
   const [PaletteView, setPaletteView] = useState<CommandPaletteModule['CommandPalette'] | null>(null);
@@ -1471,12 +1384,6 @@ function DashboardShell(): React.JSX.Element {
       });
   }, []);
 
-  const clearStatusAutoOpenTimer = () => {
-    if (statusAutoOpenTimerRef.current === null) return;
-    window.clearTimeout(statusAutoOpenTimerRef.current);
-    statusAutoOpenTimerRef.current = null;
-  };
-
   useEffect(() => {
     const open = () => setBotOnboardingOpen(true);
     window.addEventListener(OPEN_BOT_ONBOARDING_EVENT, open);
@@ -1491,9 +1398,6 @@ function DashboardShell(): React.JSX.Element {
     return () => window.removeEventListener(AUTH_EXPIRED_EVENT, open);
   }, []);
   useEffect(() => {
-    return () => clearStatusAutoOpenTimer();
-  }, []);
-  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || !isPaletteHotkey(event, PALETTE_MAC)) return;
       if (!paletteEnabledRef.current) return;
@@ -1506,24 +1410,6 @@ function DashboardShell(): React.JSX.Element {
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [closePalette, openPalette]);
-  useEffect(() => {
-    const previousAttention = previousAttentionRef.current;
-    previousAttentionRef.current = statusSummary.attention;
-
-    if (statusSummary.attention === 0) {
-      clearStatusAutoOpenTimer();
-      setStatusAutoOpen(false);
-      return;
-    }
-    if (previousAttention !== 0 || document.body.classList.contains('theme-menu-open')) return;
-
-    setStatusAutoOpen(true);
-    clearStatusAutoOpenTimer();
-    statusAutoOpenTimerRef.current = window.setTimeout(() => {
-      statusAutoOpenTimerRef.current = null;
-      setStatusAutoOpen(false);
-    }, 4000);
-  }, [statusSummary.attention]);
   const closeAuthExpired = () => {
     expiredShown = false;
     setAuthExpiredOpen(false);
@@ -1611,7 +1497,7 @@ function DashboardShell(): React.JSX.Element {
             <CommandPaletteTrigger onOpen={openPalette} />
           </div>
           <div className="topbar-actions">
-            <TopbarStatusMenu summary={statusSummary} autoOpen={statusAutoOpen} />
+            <TopbarStatusMenu summary={statusSummary} />
             <div className="topbar-tool-group">
               <button
                 type="button"
@@ -1907,6 +1793,7 @@ async function loadAuthState(): Promise<void> {
   } catch { /* keep defaults */ }
   dingtalkRoster?.onAuthStateLoaded();
   wecomRoster?.onAuthStateLoaded();
+  pluginSummaryRoster?.onAuthStateLoaded();
   await capabilitiesProbe;
 }
 
@@ -1965,34 +1852,31 @@ async function persistLocale(locale: DashboardLocale): Promise<void> {
   } catch { /* best-effort; UI already switched locally */ }
 }
 
-async function checkUpdateBadge(force = false): Promise<boolean> {
-  if (!isAuthed) return false;
-  try {
-    const r = await fetch(`/api/update/status${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
-    if (!r.ok) return false;
-    const j = await r.json();
-    botmuxUpdateStatus = j as BotmuxUpdateStatus;
-    const runtime = Array.isArray(j.cliUpdates)
-      ? j.cliUpdates.find((entry: any) => entry?.updateAvailable === true && entry?.latest)
-      : null;
-    if (j.behind === true && j.latest) {
-      updateBehind = true;
-      updateBadgeKind = 'botmux';
-      latestVersion = String(j.latest);
-    } else if (runtime) {
-      updateBehind = true;
-      updateBadgeKind = 'runtime';
-      latestVersion = String(runtime.latest);
-    } else {
-      updateBehind = false;
-      updateBadgeKind = null;
-      latestVersion = null;
-    }
-    renderShell();
-    return j.versionLookupOk !== false;
-  } catch {
-    return false;
+function checkUpdateBadge(force = false): Promise<boolean> {
+  if (!isAuthed) return Promise.resolve(false);
+  return dashboardVersionStatus.refresh(force);
+}
+
+function renderVersionStatus(): void {
+  const { status } = dashboardVersionStatus.getSnapshot();
+  botmuxUpdateStatus = status as BotmuxUpdateStatus | null;
+  const runtime = Array.isArray(status?.cliUpdates)
+    ? status.cliUpdates.find((entry: any) => entry?.updateAvailable === true && entry?.latest)
+    : null;
+  if (!status?.readFailed && status?.behind === true && status.latest) {
+    updateBehind = true;
+    updateBadgeKind = 'botmux';
+    latestVersion = status.latest;
+  } else if (!status?.readFailed && runtime) {
+    updateBehind = true;
+    updateBadgeKind = 'runtime';
+    latestVersion = String(runtime.latest);
+  } else {
+    updateBehind = false;
+    updateBadgeKind = null;
+    latestVersion = null;
   }
+  renderShell();
 }
 
 function renderAuthRequiredPage(host: HTMLElement): void {
@@ -2009,7 +1893,18 @@ function renderAuthRequiredPage(host: HTMLElement): void {
     '</section>';
 }
 
+function consumeRevertDirectDeepLink(): void {
+  const normalized = normalizeRevertDirectLocation(location.search, location.hash);
+  if (!normalized) return;
+  history.replaceState(
+    history.state,
+    '',
+    `${location.pathname}${normalized.search}${normalized.hash}`,
+  );
+}
+
 async function route(): Promise<void> {
+  consumeRevertDirectDeepLink();
   const seq = beginDashboardRoute(routeState);
   const hash = location.hash || '#/';
   activeHash = hash;
@@ -2096,6 +1991,9 @@ void (async () => {
   if (canonicalClientShellUrl) {
     window.history.replaceState(window.history.state, '', canonicalClientShellUrl);
   }
+  // Preserve the one-shot target in the hash before auth redirects, whose
+  // return URL deliberately carries the hash rather than arbitrary search flags.
+  consumeRevertDirectDeepLink();
   ui.init();
   applyShellLocaleFromHash();
   const host = document.getElementById('app-root');
@@ -2124,6 +2022,7 @@ void (async () => {
   store.on(() => {
     renderShell();
   });
+  dashboardVersionStatus.subscribe(renderVersionStatus);
 
   await loadAuthState();
   renderShell();
@@ -2171,6 +2070,12 @@ void (async () => {
   wecomRoster = roster;
   const dingRoster = startDingtalkRosterSync({ canRead: () => ui.authed && ui.hostTerminal, onUpdate: renderShell });
   dingtalkRoster = dingRoster;
+  // Plugin summaries and their provider roster belong to the SPA, not Overview:
+  // deep links and route changes must retain the same deployment capabilities.
+  pluginSummaryRoster = startPluginDashboardSummarySync({
+    canRead: () => ui.authed && ui.hostTerminal,
+    hidden: () => document.hidden,
+  });
   // Mount the selected page immediately. Its shell/skeleton and independent
   // Bot configuration reads must not wait for global session/schedule data.
   await runDashboardStartup({

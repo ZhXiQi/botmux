@@ -3,12 +3,28 @@ import { normalizeExistingAppServerEndpoint } from './existing-app-server.js';
 import { JsonRpcStdioCore } from '../utils/jsonrpc-stdio.js';
 import type { Session } from '../types.js';
 
+/** Whether a request error means the App Server version does not know the
+ * method. The JSON-RPC standard code is -32601, but Codex's Rust decoder
+ * rejects an unknown method with -32600 "Invalid request: unknown variant
+ * `<method>`" (verified against the real App Server), so both shapes count.
+ * Arbitrary -32600 errors (bad params etc.) must not trigger the legacy read. */
+export function isUnsupportedAppServerMethodError(error: unknown, method: string): boolean {
+  if (!(error instanceof Error) || !('code' in error)) return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === -32601) return true;
+  if (code !== -32600) return false;
+  // The same decoder wording is also used for an unknown PARAMETER enum.
+  // Only the exact method name in the variant position proves method absence.
+  const variant = /unknown variant\s+`([^`]+)`/i.exec(error.message)?.[1];
+  return variant === method;
+}
+
 /** A short-lived client of the existing server, never a server subprocess. */
 export class SharedThreadClient {
   private readonly socket: WebSocket;
   private readonly ready: Promise<void>;
   private readonly rpc = new JsonRpcStdioCore({
-    mapRpcError: (method, error) => new Error(`${method}: ${error.message}`),
+    mapRpcError: (method, error) => Object.assign(new Error(`${method}: ${error.message}`), { code: error.code }),
     onMessage: message => {
       if (message.method && message.id !== undefined) {
         this.socket.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: {
@@ -70,6 +86,7 @@ export interface SharedThreadRemote {
 export async function openSharedThread(
   mutate: <T>(change: (session: Session) => T) => T,
   remote: SharedThreadRemote,
+  launchDefaults?: Pick<Session, 'model' | 'reasoningEffort'>,
 ): Promise<string> {
   const opening = mutate(session => {
     if (session.status !== 'active' || session.cliId !== 'codex') {
@@ -80,13 +97,17 @@ export async function openSharedThread(
     if (session.projectRouteRevision !== value.projectRouteRevision) {
       throw new Error('Shared thread route changed; reconcile before retrying');
     }
-    // The externally managed server owns model configuration; the remote TUI
-    // worker refuses an explicit serviceTier on attachment. Reset it inside the
+    // New threads use effective Agent/Bot launch defaults; existing threads
+    // retain their own selection. The remote TUI worker refuses an explicit
+    // serviceTier on attachment. Reset it inside the
     // same checkpoint transaction as /adopt does at bind time, covering every
     // retry and the already-bound idempotent re-entry below.
     session.serviceTier = 'inherit';
+    const selected = launchDefaults ?? session;
+    const defaults = { model: selected.model?.trim() || undefined,
+      reasoningEffort: selected.reasoningEffort };
     if (session.cliSessionId && session.existingAppServerEndpoint === value.endpoint) {
-      return { ...value, threadId: session.cliSessionId, route: session.projectRouteRevision };
+      return { ...value, ...defaults, threadId: session.cliSessionId, route: session.projectRouteRevision };
     }
     if (value.phase === 'creating') {
       throw new Error('Shared thread creation result unknown; reconcile before retrying');
@@ -94,14 +115,17 @@ export async function openSharedThread(
     if (!value.threadId) {
       value.phase = 'creating';
     }
-    return { ...value, route: session.projectRouteRevision };
+    return { ...value, ...defaults, route: session.projectRouteRevision };
   });
   let threadId = opening.threadId;
   if (!threadId) {
     const result = opening.sourceThreadId
       ? await remote.request('thread/fork', { threadId: opening.sourceThreadId,
         ...(opening.sourceLastTurnId ? { lastTurnId: opening.sourceLastTurnId } : {}), ephemeral: false })
-      : await remote.request('thread/start', { cwd: opening.cwd, ephemeral: false });
+      : await remote.request('thread/start', { cwd: opening.cwd, ephemeral: false,
+        ...(opening.model ? { model: opening.model } : {}),
+        ...(opening.reasoningEffort ? { config: { model_reasoning_effort: opening.reasoningEffort } } : {}),
+      });
     threadId = result?.thread?.id;
     if (typeof threadId !== 'string' || !threadId || threadId === opening.sourceThreadId) {
       throw new Error('Invalid shared thread creation receipt');

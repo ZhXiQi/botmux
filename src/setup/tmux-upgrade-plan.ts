@@ -25,6 +25,7 @@ import type { PackageManager, PlatformInfo } from './detect-platform.js';
 import {
   buildTmuxUpgradeArgv,
   nonInteractivePrivilegedArgv,
+  tmuxClientEnv,
   tmuxEnv,
 } from './ensure-tmux.js';
 import {
@@ -384,12 +385,15 @@ export type UpgradeCommandRunner = (
   argv: string[],
   opts: {
     timeoutMs: number;
+    cwd?: string;
     /** SIGTERM → SIGKILL grace for the detached process group. */
     killGraceMs?: number;
     env: NodeJS.ProcessEnv;
     onLine: (line: string) => void;
     /** The installer process started (its pid leads its own process group). */
     onSpawn?: (pid: number) => void;
+    /** Publish the installer's lease while its stdin gate is still closed. */
+    claimBeforeExec?: (pid: number) => void;
   },
 ) => Promise<UpgradeStepResult>;
 
@@ -528,7 +532,7 @@ export function whichOnPath(name: string, pathValue: string | undefined): string
 function quietExec(bin: string, args: string[], timeoutMs = 10_000): Promise<string | null> {
   return new Promise(resolve => {
     try {
-      execFile(bin, args, { encoding: 'utf-8', timeout: timeoutMs, env: tmuxEnv(), maxBuffer: 1 << 20 }, (error, stdout) => {
+      execFile(bin, args, { encoding: 'utf-8', timeout: timeoutMs, env: tmuxClientEnv(), maxBuffer: 1 << 20 }, (error, stdout) => {
         resolve(error ? null : String(stdout ?? ''));
       });
     } catch {
@@ -538,7 +542,7 @@ function quietExec(bin: string, args: string[], timeoutMs = 10_000): Promise<str
 }
 
 export function defaultTmuxUpgradeProbe(platform: PlatformInfo): TmuxUpgradeProbe {
-  const pathValue = tmuxEnv().PATH;
+  const pathValue = tmuxClientEnv().PATH;
   const managedRoot = managedTmuxRoot();
   return {
     platform,
@@ -636,6 +640,7 @@ export const spawnUpgradeCommand: UpgradeCommandRunner = (argv, opts) => new Pro
   let settled = false;
   let timedOut = false;
   let killTimer: NodeJS.Timeout | undefined;
+  let timer: NodeJS.Timeout | undefined;
   let groupWatch: NodeJS.Timeout | undefined;
   let childPid: number | undefined;
   const groupAlive = (): boolean => {
@@ -681,9 +686,13 @@ export const spawnUpgradeCommand: UpgradeCommandRunner = (argv, opts) => new Pro
   };
   let child: ReturnType<typeof spawn>;
   try {
-    child = spawn(argv[0]!, argv.slice(1), {
-      stdio: ['ignore', fd, fd],
+    const command = opts.claimBeforeExec
+      ? ['/bin/sh', '-c', 'IFS= read -r ready && [ "$ready" = start ] && exec "$@"', 'install-gate', ...argv]
+      : argv;
+    child = spawn(command[0]!, command.slice(1), {
+      stdio: [opts.claimBeforeExec ? 'pipe' : 'ignore', fd, fd],
       env: opts.env,
+      cwd: opts.cwd,
       detached: process.platform !== 'win32',
     });
   } catch (err) {
@@ -692,7 +701,7 @@ export const spawnUpgradeCommand: UpgradeCommandRunner = (argv, opts) => new Pro
   }
   childPid = child.pid;
   if (child.pid !== undefined) opts.onSpawn?.(child.pid);
-  const timer = setTimeout(() => {
+  timer = setTimeout(() => {
     timedOut = true;
     signalGroup('SIGTERM');
     killTimer = setTimeout(() => {
@@ -705,4 +714,14 @@ export const spawnUpgradeCommand: UpgradeCommandRunner = (argv, opts) => new Pro
   timer.unref?.();
   child.on('error', err => finish({ code: null, signal: null, timedOut, error: err.message }));
   child.on('exit', (code, signal) => finish({ code, signal, timedOut }));
+  if (opts.claimBeforeExec && child.pid !== undefined && child.stdin) {
+    child.stdin.on('error', () => { /* exit/error reports installer failure */ });
+    try {
+      opts.claimBeforeExec(child.pid);
+      child.stdin.end('start\n');
+    } catch {
+      // EOF without the start token exits the gate before the installer runs.
+      child.stdin.destroy();
+    }
+  }
 });

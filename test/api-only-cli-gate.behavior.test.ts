@@ -190,4 +190,67 @@ d('root-dispatch transport gate — behavioral, tamper-resistant (built CLI)', (
     expect(out).not.toMatch(/this managed turn has no Feishu transport/);
     writeAncestryMarker(VIRTUAL_SID);
   });
+
+  it('topic omt_ lookup honors virtual, headless, apiOnly and conflict gates while local reads stay available', () => {
+    mkdirSync(join(DATA_DIR, 'queues'), { recursive: true });
+    writeFileSync(join(DATA_DIR, 'queues/om_root.jsonl'),
+      JSON.stringify({ messageId: 'om_message', content: 'local topic body', createTime: 1000 }) + '\n');
+    const reindex = runCli(['topic', 'reindex'], { BOTMUX_TOPIC_SEARCH: '1' });
+    expect(reindex.code, reindex.out).toBe(0);
+    for (const [sid, chatId, pattern] of [
+      [VIRTUAL_SID, 'http_async_behaviorzero', /unavailable|no Feishu|HTTP control-API/],
+      [HEADLESS_SID, 'headless_hl_behaviorzero', /unavailable|no Feishu|headless automation session|HTTP control-API/],
+    ] as const) {
+      writeAncestryMarker(sid);
+      const result = runCli(['topic', 'show', 'omt_native'], {
+        BOTMUX_SESSION_ID: sid, BOTMUX_CHAT_ID: chatId, BOTMUX_LARK_APP_ID: 'cli_test_bot', BOTMUX_TOPIC_SEARCH: '1',
+      });
+      expect(result.code, result.out).toBe(2);
+      expect(result.out).toMatch(pattern);
+    }
+    writeAncestryMarker(REAL_SID);
+    const botsPath = join(DATA_DIR, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([{ larkAppId: 'cli_test_bot', larkAppSecret: '', cliId: 'claude-code', apiOnly: true }]));
+    const apiOnly = runCli(['topic', 'show', 'omt_native'], {
+      BOTS_CONFIG: botsPath, BOTMUX_SESSION_ID: REAL_SID, BOTMUX_CHAT_ID: 'oc_real_behavior',
+      BOTMUX_LARK_APP_ID: 'cli_test_bot', BOTMUX_TOPIC_SEARCH: '1',
+    });
+    expect(apiOnly.code, apiOnly.out).toBe(2);
+    expect(apiOnly.out).toMatch(/unavailable|no Feishu|apiOnly/);
+    rmSync(botsPath, { force: true });
+    const conflict = runCli(['topic', 'show', 'omt_native'], {
+      BOTMUX_SESSION_ID: VIRTUAL_SID, BOTMUX_CHAT_ID: 'http_async_behaviorzero',
+      BOTMUX_LARK_APP_ID: 'cli_test_bot', BOTMUX_TOPIC_SEARCH: '1',
+    });
+    expect(conflict.code, conflict.out).toBe(2);
+    expect(conflict.out).toMatch(/ancestor process marker names session|unavailable|no Feishu|HTTP control-API/);
+    writeAncestryMarker(REAL_SID);
+    const local = runCli(['topic', 'show', 'om_root'], {
+      BOTMUX_SESSION_ID: VIRTUAL_SID, BOTMUX_CHAT_ID: 'http_async_behaviorzero',
+      BOTMUX_LARK_APP_ID: 'cli_test_bot', BOTMUX_TOPIC_SEARCH: '1',
+    });
+    expect(local.code, local.out).toBe(0);
+    expect(local.out).not.toMatch(/HTTP control-API session|core-only apiOnly/);
+  }, 120_000);
+
+  it('native WeCom send path refuses an ancestry/env session conflict before dispatching (cross-session guard)', () => {
+    // The native-gateway send branch intentionally bypasses the Feishu transport
+    // gate (a WeCom core session is apiOnly/virtual by design), but it must
+    // still honor the tamper-resistant ancestry-vs-env conflict verdict. The
+    // marker at THIS test process names session A; the spawned CLI's ppid is
+    // this process, while BOTMUX_SESSION_ID names a different session B.
+    writeAncestryMarker(VIRTUAL_SID);
+    const nativeDataDir = join(DATA_DIR, 'native-gateway-core-mark');
+    mkdirSync(nativeDataDir, { recursive: true });
+    writeFileSync(join(nativeDataDir, '.native-gateway-core'), '{"schemaVersion":1}\n');
+    const envSessionB = 'sess_behavior_conflict_B_4851';
+    const { code, out } = runCli(['send', 'hello'], {
+      BOTMUX_CORE_ONLY_DATA_DIR: nativeDataDir,
+      BOTMUX_SESSION_ID: envSessionB,
+    });
+    expect(code, `conflict send exit code, output: ${out}`).toBe(2);
+    expect(out).toMatch(/ancestor process marker names session/);
+    expect(out).toContain(VIRTUAL_SID);
+    expect(out).toContain(envSessionB);
+  });
 });

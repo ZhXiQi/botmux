@@ -1,11 +1,17 @@
 // Reactive client cache + SSE consumer for the botmux dashboard SPA.
 import { isWecomSource } from './providers/registry.js';
+import { DEFAULT_SESSION_TITLE_MODE, isSessionTitleMode, type SessionTitleMode } from '../../core/session-title-mode.js';
 
 type Session = Record<string, any> & { sessionId: string; status: string };
 type Schedule = Record<string, any> & { id: string };
 
 export interface ContentSearchMatch { snippet: string; time: number | null; rank: number }
-export interface ContentSearchSnapshot { query: string; matches: ReadonlyMap<string, ContentSearchMatch> }
+type ContentSearchStatus = 'loading' | 'ok' | 'not_allowed' | 'too_short' | 'unavailable';
+export interface ContentSearchSnapshot {
+  query: string;
+  status: ContentSearchStatus;
+  matches: ReadonlyMap<string, ContentSearchMatch>;
+}
 interface SessionPageResponse {
   sessions: Session[];
   closedCursor?: string | null;
@@ -16,6 +22,7 @@ interface SessionPageResponse {
 }
 
 export interface StoreSnapshot {
+  sessionTitleMode: SessionTitleMode;
   sessions: ReadonlyMap<string, Session>;
   schedules: ReadonlyMap<string, Schedule>;
   online: boolean;
@@ -62,9 +69,43 @@ const NO_CONTENT_MATCHES: ReadonlyMap<string, ContentSearchMatch> = new Map();
 export function contentMatchesForQuery(
   snapshots: ReadonlyMap<string, ContentSearchSnapshot>, query: string, owner = 'default',
 ): ReadonlyMap<string, ContentSearchMatch> {
+  return contentSearchForQuery(snapshots, query, owner)?.matches ?? NO_CONTENT_MATCHES;
+}
+
+export function contentSearchForQuery(
+  snapshots: ReadonlyMap<string, ContentSearchSnapshot>, query: string, owner: string,
+): ContentSearchSnapshot | undefined {
   const normalized = normalizeSessionSearchQuery(query);
   const snapshot = snapshots.get(owner);
-  return normalized && snapshot && normalized === snapshot.query ? snapshot.matches : NO_CONTENT_MATCHES;
+  return normalized && snapshot?.query === normalized ? snapshot : undefined;
+}
+
+/** Merge a `session.update` patch onto a cached row, removing optional live
+ *  fields (`credits`, `contextUsage`, `runtimeMode`, `qoderAvailableCommands`)
+ *  cleanly when a patch sends explicit clear markers (`null`/`undefined`) so
+ *  stale values never linger across a session switch/reset. */
+export function mergeSessionUpdatePatch(
+  cur: Session,
+  patch: Record<string, unknown> | null | undefined,
+): Session {
+  if (!patch || typeof patch !== 'object') return cur;
+  const next: Session = { ...cur, ...patch };
+  if (Object.prototype.hasOwnProperty.call(patch, 'credits') && (patch.credits === null || patch.credits === undefined)) {
+    delete next.credits;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'contextUsage') && (patch.contextUsage === null || patch.contextUsage === undefined)) {
+    delete next.contextUsage;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'runtimeMode') && (patch.runtimeMode === null || patch.runtimeMode === undefined)) {
+    delete next.runtimeMode;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderModeBypassBlocked') && (patch.qoderModeBypassBlocked === null || patch.qoderModeBypassBlocked === undefined)) {
+    delete next.qoderModeBypassBlocked;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderAvailableCommands') && (patch.qoderAvailableCommands === null || patch.qoderAvailableCommands === undefined)) {
+    delete next.qoderAvailableCommands;
+  }
+  return next;
 }
 
 export class Store {
@@ -72,6 +113,8 @@ export class Store {
   sessions = new Map<string, Session>();
   schedules = new Map<string, Schedule>();
   online = true;
+  private sessionTitleMode: SessionTitleMode = DEFAULT_SESSION_TITLE_MODE;
+  private titleModeRevision = 0;
   scheduleTimeZone = '';
   schedulesAvailable = true;
   private schedulesReady = false;
@@ -84,11 +127,18 @@ export class Store {
   private sessionReads = new Map<string, Promise<number | typeof STALE_PAGE>>();
   private historyLoad: Promise<void> | null = null;
   private sessionReadEvents = new Set<Array<{ type: string; body: Record<string, unknown> }>>();
+  /** Monotonic sequence of page reads (pagination/search/deep-link) in start order. */
+  private pageReadSeq = 0;
+  /** Per-session sequence of the page response that last arbitrated its
+   *  request-scoped `snapshotStale` flag, so an older concurrent response
+   *  resolving late cannot overwrite a newer observation for the same row. */
+  private rowFreshnessSeq = new Map<string, number>();
   private contentRequest = 0;
   private contentRequests = new Map<string, number>();
   private contentSearch = new Map<string, ContentSearchSnapshot>();
   private version = 0;
   private snapshot: StoreSnapshot = {
+    sessionTitleMode: this.sessionTitleMode,
     sessions: this.sessions,
     schedules: this.schedules,
     online: this.online,
@@ -110,6 +160,23 @@ export class Store {
   // Run history is intentionally not part of Schedule rows. The schedules page
   // uses this narrow signal to refresh its task-local, read-only log preview.
   private scheduleRunLogListeners = new Set<(taskId?: string) => void>();
+  private scheduleObservationSeq = 0;
+  private scheduleObservations = new Map<string, number>();
+
+  /** Local observation generation used to stop a delayed mutation response from
+   * overwriting any newer SSE/snapshot/delete observation for the same task. */
+  scheduleVersion(id: string): number {
+    return this.scheduleObservations.get(id) ?? 0;
+  }
+
+  private noteScheduleObservation(id: string): void {
+    this.scheduleObservations.set(id, ++this.scheduleObservationSeq);
+  }
+
+  private noteScheduleSnapshot(schedules: Schedule[] | null): void {
+    for (const id of this.scheduleObservations.keys()) this.noteScheduleObservation(id);
+    for (const schedule of schedules ?? []) this.noteScheduleObservation(schedule.id);
+  }
 
   setScheduleTimeZone(tz: string) {
     if (typeof tz === 'string' && tz && this.scheduleTimeZone !== tz) {
@@ -126,6 +193,7 @@ export class Store {
   replaceSnapshot(rows: Session[], schedules: Schedule[] | null, scheduleTimeZone?: string,
     history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
     this.replaceSessionRows(rows, history);
+    this.noteScheduleSnapshot(schedules);
     this.schedules.clear();
     for (const schedule of schedules ?? []) this.schedules.set(schedule.id, schedule);
     this.schedulesAvailable = schedules !== null;
@@ -138,13 +206,18 @@ export class Store {
     }
   }
   /** Commit the critical session list without waiting for optional schedules. */
-  replaceSessionsSnapshot(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
+  replaceSessionsSnapshot(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[]; sessionTitleMode?: unknown }) {
+    if (isSessionTitleMode(history?.sessionTitleMode)) {
+      this.sessionTitleMode = history.sessionTitleMode;
+      this.titleModeRevision++;
+    }
     this.replaceSessionRows(rows, history);
     this.bootstrapped = true;
     this.emit();
   }
 
   replaceSchedulesSnapshot(schedules: Schedule[] | null, timezone?: string) {
+    this.noteScheduleSnapshot(schedules);
     this.schedules.clear();
     for (const schedule of schedules ?? []) this.schedules.set(schedule.id, schedule);
     this.schedulesAvailable = schedules !== null;
@@ -152,6 +225,19 @@ export class Store {
     if (timezone) this.scheduleTimeZone = timezone;
     this.emit();
     if (schedules !== null) for (const fn of this.scheduleRunLogListeners) fn();
+  }
+
+  /** Install the authoritative composed row returned by a successful schedule
+   * mutation only if no newer observation arrived after `expectedVersion`. */
+  upsertSchedule(schedule: Schedule, expectedVersion?: number): boolean {
+    if (!schedule || typeof schedule.id !== 'string' || !schedule.id
+      || expectedVersion !== undefined && this.scheduleVersion(schedule.id) !== expectedVersion) return false;
+    this.schedules.set(schedule.id, schedule);
+    this.noteScheduleObservation(schedule.id);
+    this.schedulesAvailable = true;
+    this.schedulesReady = true;
+    this.emit();
+    return true;
   }
 
   private replaceSessionRows(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
@@ -168,6 +254,9 @@ export class Store {
       ? []
       : [...this.sessions.values()].filter(row => row.status === 'closed' && (!isWecomSource(row) || !Array.isArray(history?.wecomSessionIds) || history.wecomSessionIds.includes(row.sessionId)));
     this.sessions.clear();
+    // Snapshot replacement is generation-arbitrated and installs authoritative
+    // rows; freshness ordering bookkeeping for the old map no longer applies.
+    this.rowFreshnessSeq.clear();
     for (const row of rows) this.sessions.set(row.sessionId, row);
     for (const row of keptClosed) {
       if (!this.sessions.has(row.sessionId)) this.sessions.set(row.sessionId, row);
@@ -224,21 +313,38 @@ export class Store {
     const q = normalizeSessionSearchQuery(query);
     const request = ++this.contentRequest;
     this.contentRequests.set(owner,request);
-    this.contentSearch.set(owner,{ query: q,matches: NO_CONTENT_MATCHES });
+    this.setContentSearch(owner, { query: q, status: 'loading', matches: NO_CONTENT_MATCHES });
     this.emit();
     if (!q) return Promise.resolve();
+    const noteUnavailable = () => {
+      if (this.contentRequests.get(owner) !== request) return;
+      this.setContentSearch(owner, { query: q, status: 'unavailable', matches: NO_CONTENT_MATCHES });
+      this.emit();
+    };
     return this.readCurrent(() => this.contentRequests.get(owner) === request
       ? `/api/sessions?view=content&q=${encodeURIComponent(q)}` : null, false, page => {
       if (this.contentRequests.get(owner) !== request) return false;
       const matches = new Map<string, ContentSearchMatch>();
-      if (page.contentSearch === 'ok') {
-        for (const [rank, match] of (page.contentMatches ?? []).entries()) {
+      let status: ContentSearchStatus = 'unavailable';
+      if (page.contentSearch === 'ok' && Array.isArray(page.contentMatches)) {
+        status = 'ok';
+        for (const [rank, match] of page.contentMatches.entries()) {
+          if (!match || typeof match.sessionId !== 'string' || typeof match.snippet !== 'string') continue;
           matches.set(match.sessionId, { snippet: match.snippet, time: match.time, rank });
         }
+      } else if (page.contentSearch === 'not_allowed' || page.contentSearch === 'too_short') {
+        status = page.contentSearch;
       }
-      this.contentSearch.set(owner,{ query: q,matches });
+      this.setContentSearch(owner, { query: q, status, matches });
       return true;
-    }, owner).then(() => undefined).catch(() => undefined);
+    }, `${owner}:${request}`).then(result => {
+      if (result === null) noteUnavailable();
+    }).catch(noteUnavailable);
+  }
+
+  private setContentSearch(owner: string, result: ContentSearchSnapshot): void {
+    // Search surfaces memoize matches by this map's identity.
+    this.contentSearch = new Map(this.contentSearch).set(owner, result);
   }
 
   /** Read one page; when a snapshot replacement made it stale, retry once against
@@ -268,6 +374,10 @@ export class Store {
     if (existing) return existing;
     const events: Array<{ type: string; body: Record<string, unknown> }> = [];
     this.sessionReadEvents.add(events);
+    // Sequence at request START (not application time): concurrent page reads
+    // may resolve out of order, and the earlier-started response is the older
+    // freshness observation even if it lands last.
+    const pageSeq = ++this.pageReadSeq;
     const request = (async (): Promise<number | typeof STALE_PAGE> => {
       const response = await this.request(path);
       if (!response.ok) throw new Error('session_page_unavailable');
@@ -278,14 +388,35 @@ export class Store {
       // older in-flight page override a newer provider deletion snapshot.
       if (providerGeneration === this.providerAvailabilityGeneration && Array.isArray(page.wecomSessionIds)) {
         this.providerSessionIds = new Set(page.wecomSessionIds); this.providerAvailabilityGeneration++;
-        for (const [id,row] of this.sessions) if(isWecomSource(row) && !this.providerSessionIds.has(id)) this.sessions.delete(id);
+        for (const [id,row] of this.sessions) {
+          if (isWecomSource(row) && !this.providerSessionIds.has(id)) {
+            this.sessions.delete(id);
+            this.rowFreshnessSeq.delete(id);
+          }
+        }
       }
       const added = new Set<string>();
       for (const row of page.sessions) {
         if (isWecomSource(row) && this.providerSessionIds && !this.providerSessionIds.has(row.sessionId)) continue;
-        if (!this.sessions.has(row.sessionId)) {
+        const current = this.sessions.get(row.sessionId);
+        if (!current) {
           this.sessions.set(row.sessionId, row);
           added.add(row.sessionId);
+          this.rowFreshnessSeq.set(row.sessionId, pageSeq);
+        } else {
+          // Arbitrate the request-scoped snapshotStale flag per row by request
+          // start sequence: an older concurrent response may still add rows and
+          // its merge keeps SSE-updated fields, but it must not overwrite a
+          // newer response's marker for a row the newer response covered.
+          const appliedSeq = this.rowFreshnessSeq.get(row.sessionId) ?? 0;
+          if (pageSeq >= appliedSeq) {
+            if (current.snapshotStale !== row.snapshotStale) {
+              // A page can revisit a row already advanced by SSE. Only the
+              // request-scoped freshness belongs to this snapshot.
+              this.sessions.set(row.sessionId, { ...current, snapshotStale: row.snapshotStale });
+            }
+            this.rowFreshnessSeq.set(row.sessionId, pageSeq);
+          }
         }
       }
       this.sessionReadEvents.delete(events);
@@ -316,29 +447,37 @@ export class Store {
       this.sessions.set(body.session.sessionId, body.session);
     } else if (type === 'session.update') {
       const cur = this.sessions.get(body.sessionId);
-      if (cur) this.sessions.set(body.sessionId, { ...cur, ...body.patch });
+      if (cur) this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, body.patch));
     } else if (type === 'session.exited') {
       const cur = this.sessions.get(body.sessionId);
       if (cur) {
-        this.sessions.set(body.sessionId, {
-          ...cur,
+        this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, {
           status: 'closed',
           queuedActivationPending: null,
           queuedActivationTailCount: null,
-        });
+          runtimeMode: null,
+          qoderModeBypassBlocked: null,
+          qoderAvailableCommands: null,
+        }));
       }
     } else if (type === 'schedule.created') {
+      this.noteScheduleObservation(body.schedule.id);
       this.schedules.set(body.schedule.id, body.schedule);
     } else if (type === 'schedule.updated') {
+      this.noteScheduleObservation(body.id);
       const cur = this.schedules.get(body.id);
       if (cur) this.schedules.set(body.id, { ...cur, ...body.patch });
     } else if (type === 'schedule.deleted') {
+      this.noteScheduleObservation(body.id);
       this.schedules.delete(body.id);
     } else if (type === 'schedule.fired') {
       if (typeof body?.id === 'string') {
         for (const fn of this.scheduleRunLogListeners) fn(body.id);
       }
       return; // history lives behind the task-scoped log endpoint
+    } else if (type === 'dashboard.sessionTitleMode') {
+      this.acceptTitleMode(body?.mode);
+      return;
     } else if (type === 'schedule.timezone') {
       // Effective schedule timezone changed (settings save → daemon realign) —
       // re-render all schedule times in the new zone without a page reload.
@@ -413,11 +552,21 @@ export class Store {
   setOnline(v: boolean) {
     if (this.online !== v) { this.online = v; this.emit(); }
   }
+  /** A delayed settings response must not undo a newer change from another device. */
+  get sessionTitleModeRevision() { return this.titleModeRevision; }
+  acceptTitleMode(mode: unknown, expectedRevision = this.titleModeRevision) {
+    if (expectedRevision !== this.titleModeRevision || !isSessionTitleMode(mode)) return;
+    this.titleModeRevision++;
+    if (this.sessionTitleMode === mode) return;
+    this.sessionTitleMode = mode;
+    this.emit();
+  }
   on(fn: () => void) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   getSnapshot(): StoreSnapshot { return this.snapshot; }
   private emit() {
     this.version += 1;
     this.snapshot = {
+      sessionTitleMode: this.sessionTitleMode,
       sessions: this.sessions,
       schedules: this.schedules,
       online: this.online,
@@ -520,7 +669,7 @@ export const SSE_HIDDEN_SUSPEND_MS = 60_000;
 /** `EventSource.OPEN`。不读静态常量，测试替身不必实现它。 */
 const EVENT_SOURCE_OPEN = 1;
 
-export async function bootstrap(options: DashboardBootstrapOptions = {}) {
+export async function bootstrap(options: DashboardBootstrapOptions = {}, targetStore: Store = store) {
   const canReadSchedules = options.canReadSchedules ?? (() => true);
   // Establish SSE before fetching snapshots, then buffer events while each
   // authoritative snapshot is installed.
@@ -528,7 +677,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
   let snapshotReady = false;
   let sessionsReady = false;
   const types = [
-    'session.spawned', 'session.update', 'session.exited',
+    'session.spawned', 'session.update', 'session.exited', 'dashboard.sessionTitleMode',
     'schedule.created', 'schedule.updated', 'schedule.deleted',
     'schedule.fired', 'schedule.timezone', 'bots.changed', 'bots.roster', 'heartbeat',
     WECOM_SESSIONS_HINT,
@@ -557,7 +706,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           const response = await sessions;
           if (!response.ok) throw new Error('session_snapshot_unavailable');
           const s = await response.json();
-          store.replaceSessionsSnapshot(s.sessions ?? [], s);
+          targetStore.replaceSessionsSnapshot(s.sessions ?? [], s);
           options.onBoardSnapshot?.(s);
           options.onSessionSnapshot?.(s);
           sessionsReady = true;
@@ -567,17 +716,17 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           const scheduleEvents = [];
           for (const event of buffered.splice(0)) {
             if (event.type.startsWith('schedule.')) scheduleEvents.push(event);
-            else store.applySse(event.type, event.body);
+            else targetStore.applySse(event.type, event.body);
           }
           buffered.push(...scheduleEvents);
           const sch = await schedules;
-          store.replaceSchedulesSnapshot(sch?.schedules ?? null, sch?.timezone);
+          targetStore.replaceSchedulesSnapshot(sch?.schedules ?? null, sch?.timezone);
           completedReconcile = generation;
         } finally {
           snapshotReady = true;
           sessionsReady = true;
           for (const event of buffered.splice(0)) {
-            store.applySse(event.type, event.body);
+            targetStore.applySse(event.type, event.body);
           }
         }
       }
@@ -607,7 +756,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           const body = await response.json();
           if (!canRead() || !Array.isArray(body?.sessions)) continue;
           const providerIds = Array.isArray(body.wecomSessionIds) ? body.wecomSessionIds : undefined;
-          store.replaceProviderRows(body.sessions, providerIds);
+          targetStore.replaceProviderRows(body.sessions, providerIds);
           options.onSessionSnapshot?.(body);
         } catch {
           // 下一次提示或对齐会再读。
@@ -641,7 +790,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
   let rosterDigest: string | null = null;
 
   const deliver = (type: string, body: any): void => {
-    if (snapshotReady || (sessionsReady && !type.startsWith('schedule.'))) store.applySse(type, body);
+    if (snapshotReady || (sessionsReady && !type.startsWith('schedule.'))) targetStore.applySse(type, body);
     else buffered.push({ type, body });
   };
 
@@ -695,7 +844,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
       });
     }
     source.onerror = () => {
-      if (live === stream) store.setOnline(false);
+      if (live === stream) targetStore.setOnline(false);
     };
     source.onopen = () => {
       if (live !== stream) return;
@@ -706,7 +855,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
       stream.realtime = false;
       stream.lastHeartbeat = null;
       stream.lastFrameAt = Date.now();
-      store.setOnline(true);
+      targetStore.setOnline(true);
       // Reconcile on EVERY open, first one included. Constructing an EventSource
       // does not mean the server-side listener exists yet, so a snapshot taken
       // before this point can miss whatever happened in that window; a reconnect
@@ -741,7 +890,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
     if (Date.now() - stream.lastFrameAt < SSE_STALE_MS) return;
     // close() 会中止那条挂死的请求、把连接还给浏览器。
     disconnect();
-    store.setOnline(false);
+    targetStore.setOnline(false);
     reconnect();
   }, SSE_WATCHDOG_TICK_MS);
 

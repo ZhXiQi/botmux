@@ -1,3 +1,4 @@
+import { isTMatesSelection } from '../../adapters/tmates/selection.js';
 import {DEFAULT_WECOM_SESSION_MODE,validateWecomSessionMode} from '../../im/wecom/config/session-mode.js';
 import {wecomCommandTriggerConflicts,wecomTriggerPassthrough} from '../../im/wecom/config/command-triggers.js';
 import { resolveCliSelection, selectionKeyForBot } from '../../setup/cli-selection.js';
@@ -10,7 +11,7 @@ import { buildModelChoicesResponse, isKnownSelectionKey } from '../../services/m
 import { WECOM_MESSAGE_CONFIG_KEYS, validateWecomMessageConfig,effectiveWecomMessageConfig,WECOM_OWNER_REMINDER_STATES } from '../../im/wecom/config/message-config.js';
 import { parseBotConfigsFromText } from '../../bot-registry.js';
 import { createCliAdapterSync } from '../../adapters/cli/registry.js';
-import { evaluateReadIsolationGate } from '../../adapters/cli/read-isolation.js';
+import { evaluateReadIsolationGate, qoderReadIsolationRedirectSupported } from '../../adapters/cli/read-isolation.js';
 import { backendSandboxCompatibilityError } from '../../adapters/backend/session-backend-selector.js';
 import { localSandboxApplies } from '../../adapters/backend/sandbox.js';
 import { probeScratchCapability } from '../../adapters/backend/scratch-capability.js';
@@ -22,7 +23,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { wecomFleetMemberEnvFromDotEnv } from '../../im/wecom/config/fleet-members.js';
-import { stripDashboardH5Env } from '../../utils/child-env.js';
+import { stripDashboardH5Env, stripPeerForwardEnv } from '../../utils/child-env.js';
 import { createHash,randomUUID } from 'node:crypto';
 import { ALL_CLI_IDS } from '../../adapters/cli/registry.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from '../../core/core-only-bot-profile.js';
@@ -43,6 +44,7 @@ const revision = (text: string) => createHash('sha256').update(text).digest('hex
 export function wecomFleetMemberEnvironment(baseEnv: NodeJS.ProcessEnv, envFileText: string | undefined): NodeJS.ProcessEnv {
   const base: NodeJS.ProcessEnv = { ...baseEnv };
   stripDashboardH5Env(base);
+  stripPeerForwardEnv(base);
   return { ...base, ...wecomFleetMemberEnvFromDotEnv(envFileText, base) };
 }
 
@@ -173,6 +175,7 @@ export class WecomDashboardConfig {
       // credential source) is not probed, and a CLI profile directory is read
       // instead of the host's default one. Trying out another selection keeps
       // probing in the sanitized environment, as before.
+      canProbe: context.canProbe || !savedSelection,
       supportsModelDiscovery: () => context.canProbe || !savedSelection,
       adapterFactory: (cliId, pathOverride) => createCliAdapterSync(cliId, pathOverride, { configDir: context.configDir }),
     });
@@ -188,7 +191,9 @@ export class WecomDashboardConfig {
     }]))[0];
     let adapterSupports = false;
     try {
-      adapterSupports = createCliAdapterSync(cfg.cliId, cfg.cliPathOverride).supportsReadIsolation === true;
+      const adapter = createCliAdapterSync(cfg.cliId, cfg.cliPathOverride);
+      adapterSupports = adapter.supportsReadIsolation === true
+        && qoderReadIsolationRedirectSupported(adapter.id, process.platform);
     } catch { /* unavailable adapter */ }
     const env = {
       ...buildSessionChildEnv(this.memberEnv(), cfg.envPolicy, cfg.envUnset),
@@ -336,6 +341,9 @@ export class WecomDashboardConfig {
           profile.cliPathOverride = (patch.cliRuntime as Record<string, unknown>).executable;
         }
       }
+    }
+    if (isTMatesSelection(cli, typeof profile.wrapperCli === 'string' ? profile.wrapperCli : undefined)) {
+      throw new Error('wecom_invalid_configuration');
     }
     try {
       const sessionMode = body.sessionMode !== undefined ? validateWecomSessionMode(body.sessionMode) : config.sessionMode;

@@ -73,6 +73,21 @@ describe('requestProviderAuth — Meego login shared across bots', () => {
     expect((await ask('meego')).status).toBe('undeliverable');
   });
 
+  it('concurrent consent offers share one in-flight card and its failure (R2 P2-2)', async () => {
+    let finish!: (result: 'dm' | 'ephemeral' | 'failed') => void;
+    offered.mockImplementation(() => new Promise<'dm' | 'ephemeral' | 'failed'>(resolve => { finish = resolve; }));
+    const first = ask('meego');
+    await vi.waitFor(() => expect(offered).toHaveBeenCalledTimes(1));
+    const second = ask('meego');
+    await Promise.resolve();
+    finish('failed');
+    const [ra, rb] = await Promise.all([first, second]);
+    expect(ra.status).toBe('undeliverable');
+    expect(rb.status).toBe('undeliverable');
+    expect(offered).toHaveBeenCalledTimes(1);
+    expect(ra).not.toBe(rb);
+  });
+
   it('allowed: ready, nothing sent', async () => {
     consented = true;
     expect((await ask('meego')).status).toBe('ready');
@@ -105,7 +120,8 @@ describe('requestProviderAuth — Meego', () => {
     expect(r.message).not.toMatch(/https?:\/\//);
   });
 
-  it('confirms requester consent only after a private Meego link write succeeds', async () => {
+  it.each(['inline', 'dm', 'ephemeral', 'platform_dm'] as const)('confirms requester consent after a Meego link write succeeds via %s', async outcome => {
+    delivery = outcome;
     await ask('meego');
     expect(deps.meegoLinkDelivered).toHaveBeenCalledExactlyOnceWith('delivery-proof-1');
 
@@ -114,7 +130,7 @@ describe('requestProviderAuth — Meego', () => {
   });
 
   it('does not confirm a Meego link that failed or was cancelled before writing', async () => {
-    for (const outcome of ['dm_failed', 'cancelled_before_write'] as const) {
+    for (const outcome of ['dm_failed', 'out_of_range', 'cancelled_before_write'] as const) {
       __resetProviderAuthForTest();
       deps.deliver.mockClear();
       vi.mocked(deps.meegoLinkDelivered!).mockClear();
@@ -122,6 +138,18 @@ describe('requestProviderAuth — Meego', () => {
       expect((await ask('meego')).status).toBe('undeliverable');
       expect(deps.meegoLinkDelivered).not.toHaveBeenCalled();
     }
+  });
+
+  it.each(['meego', 'bytedcli'] as const)('keeps the availability refusal for repeated %s requests', async provider => {
+    delivery = 'out_of_range';
+    const first = await ask(provider);
+    expect(first).toMatchObject({ status: 'undeliverable', delivery: 'out_of_range' });
+    expect(await ask(provider)).toEqual(first);
+    expect(deps.deliver).toHaveBeenCalledTimes(1);
+    clock += LINK_RESEND_MS;
+    delivery = 'platform_dm';
+    expect(await ask(provider)).toMatchObject({ status: 'delivered', delivery: 'platform_dm' });
+    expect(deps.deliver).toHaveBeenCalledTimes(2);
   });
 
   it('a burst of refused commands sends the link once; it goes again after a while', async () => {
@@ -134,13 +162,16 @@ describe('requestProviderAuth — Meego', () => {
     expect(deps.deliver).toHaveBeenCalledTimes(2);
   });
 
-  it('refusals that arrive while the link is still going out do not send it again', async () => {
+  it('concurrent requests share the in-flight delivery outcome instead of a claimed pending', async () => {
     let release!: () => void;
     deps.deliver.mockImplementationOnce(() => new Promise<AuthLinkDelivery>(resolve => { release = () => resolve('dm'); }));
     const first = ask('meego');
-    expect((await ask('meego')).status).toBe('pending');
+    await vi.waitFor(() => expect(deps.deliver).toHaveBeenCalledTimes(1));
+    const second = ask('meego');
+    await Promise.resolve();
     release();
     expect((await first).status).toBe('delivered');
+    expect((await second).status).toBe('delivered');
     expect(deps.deliver).toHaveBeenCalledTimes(1);
   });
 
@@ -380,5 +411,41 @@ describe('deliverProviderLink — cancellation and claim ownership', () => {
 
     expect((await ask('meego')).status).toBe('pending');
     expect(deps.deliver).toHaveBeenCalledTimes(2);
+  });
+
+  it('concurrent callers share one in-flight delivery and its failure (R2 P2-2)', async () => {
+    let finish!: (result: AuthLinkDelivery) => void;
+    const send = vi.fn(() => new Promise<AuthLinkDelivery>(resolve => { finish = resolve; }));
+    const d = { deliver: send, now: () => clock };
+    const a = deliverProviderLink(input, link, d);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const b = deliverProviderLink(input, link, d);
+    await Promise.resolve();
+    finish('dm_failed');
+    const [ra, rb] = await Promise.all([a, b]);
+    expect(ra.status).toBe('undeliverable');
+    expect(rb.status).toBe('undeliverable');
+    expect(send).toHaveBeenCalledTimes(1);
+    // Each caller must own its result object: the IPC layer augments `message`
+    // per call, so a shared mutable object would cross sessions (R3 P2-2).
+    expect(ra).not.toBe(rb);
+    ra.message = 'mutated-by-caller-a';
+    expect(rb.message).not.toBe('mutated-by-caller-a');
+  });
+
+  it('concurrent callers share a successful in-flight Meego delivery and its channel', async () => {
+    let finish!: (result: AuthLinkDelivery) => void;
+    const send = vi.fn(() => new Promise<AuthLinkDelivery>(resolve => { finish = resolve; }));
+    const d = { deliver: send, now: () => clock };
+    const a = deliverProviderLink(input, link, d);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const b = deliverProviderLink(input, link, d);
+    await Promise.resolve();
+    finish('dm');
+    const [ra, rb] = await Promise.all([a, b]);
+    expect(ra).toMatchObject({ status: 'delivered', delivery: 'dm', continuationChannel: 'meego-login-event' });
+    expect(rb).toMatchObject({ status: 'delivered', delivery: 'dm', continuationChannel: 'meego-login-event' });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(ra).not.toBe(rb);
   });
 });

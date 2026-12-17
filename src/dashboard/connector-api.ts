@@ -1,6 +1,9 @@
+import { parseAgentAliases } from '../core/agent-template-selector.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isAbsolute } from 'node:path';
 import { parseEntryAgent } from '../core/entry-agent.js';
 import { validateEntryAgent } from '../core/resolve-entry-agent.js';
+import { validateWorkingDir } from '../core/working-dir.js';
 import {
   deleteConnector,
   getConnector,
@@ -20,6 +23,7 @@ import {
   generateWebhookSecretPlaintext,
   getWebhookSecret,
   listWebhookSecretRefs,
+  newWebhookSecretRef,
   setWebhookSecret,
 } from '../services/webhook-key.js';
 import { platformMachineBaseUrl } from '../platform/binding.js';
@@ -33,6 +37,7 @@ import {
   type TriggerLogStats,
 } from '../services/trigger-log-store.js';
 import type { TriggerAction, TriggerErrorCode } from '../services/trigger-types.js';
+import { CONNECTOR_INSTRUCTION_MAX_LENGTH } from './connector-limits.js';
 import { jsonRes } from './http.js';
 
 const DEFAULT_VERIFY_HEADERS = {
@@ -270,9 +275,8 @@ function normalizeConnectorInput(
     id?: string;
     prior?: ConnectorDefinition | null;
     secretRef?: string;
-    /** This request will (re)write the secret after validation (PUT with
-     *  `secret` / `rotateSecret`): count it as present for the trust gate, so
-     *  a trusted connector whose secret went missing can still be repaired. */
+    /** Count a secret written after validation as present for the trust gate,
+     *  so a new connector or one with a missing secret can be saved. */
     secretWillBeWritten?: boolean;
   },
 ): { ok: true; connector: ConnectorDefinition } | { ok: false; error: string } {
@@ -283,6 +287,12 @@ function normalizeConnectorInput(
   const verify = record(c.verify ?? prior?.verify);
   const target = record(c.target ?? prior?.target);
   const promptEnvelope = record(c.promptEnvelope ?? prior?.promptEnvelope);
+  const requestedInstruction = record(c.promptEnvelope).instruction;
+  const trimmedInstruction = typeof requestedInstruction === 'string' ? requestedInstruction.trim() : undefined;
+  if (trimmedInstruction !== undefined && trimmedInstruction.length > CONNECTOR_INSTRUCTION_MAX_LENGTH) {
+    return { ok: false, error: 'instruction_too_long' };
+  }
+  const instruction = trimmedInstruction ?? prior?.promptEnvelope.instruction;
   const loggingPolicy = record(c.loggingPolicy ?? prior?.loggingPolicy);
   const rateLimitCleared = c.rateLimit === null;
   const rateLimit = rateLimitCleared ? null : record(c.rateLimit ?? prior?.rateLimit);
@@ -311,6 +321,37 @@ function normalizeConnectorInput(
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : 'invalid_entry_agent' };
     }
+  }
+  let workingDirRoot = prior?.target.workingDirRoot;
+  if (targetProvided && hasOwn(target, 'workingDirRoot')) {
+    const root = target.workingDirRoot;
+    if (root === null || root === '') {
+      workingDirRoot = undefined;
+    } else {
+      const validated = typeof root === 'string' && isAbsolute(root) ? validateWorkingDir(root) : undefined;
+      if (!validated?.ok) return { ok: false, error: 'working_dir_root_invalid' };
+      if (targetKind !== 'turn') return { ok: false, error: 'working_dir_root_requires_turn_target' };
+      workingDirRoot = validated.resolvedPath;
+    }
+  }
+  let agentAliases = prior?.target.agentAliases;
+  let agentAliasPath = prior?.target.agentAliasPath;
+  try {
+    if (hasOwn(target, 'agentAliases')) {
+      agentAliases = parseAgentAliases(target.agentAliases);
+      for (const item of agentAliases ?? []) {
+        if (!prior?.target.agentAliases?.some(old => old.agentId === item.agentId)) {
+          validateEntryAgent({ kind: 'template', agentId: item.agentId });
+        }
+      }
+    }
+    if (hasOwn(target, 'agentAliasPath')) {
+      const path = target.agentAliasPath;
+      if (path != null && (typeof path !== 'string' || !/^(?:\$\.)?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(path))) throw new Error('Invalid Agent alias field path');
+      agentAliasPath = path ?? undefined;
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'invalid_agent_alias' };
   }
   const botIds = hasOwn(target, 'botIds')
     ? Array.from(new Set(stringList(target.botIds).map(x => x.trim()).filter(Boolean)))
@@ -376,6 +417,7 @@ function normalizeConnectorInput(
       mode: targetMode as ConnectorDefinition['target']['mode'],
       kind: targetKind as ConnectorDefinition['target']['kind'],
       botId,
+      ...(agentAliases && targetKind === 'turn' ? { agentAliases, ...(agentAliasPath ? { agentAliasPath } : {}) } : {}),
       ...(agent && targetKind === 'turn' ? { agent } : {}),
       ...(botIds && botIds.length > 0 ? { botIds: botIds.includes(botId) ? botIds : [botId, ...botIds] } : {}),
       ...(chatId ? { chatId } : {}),
@@ -383,6 +425,7 @@ function normalizeConnectorInput(
         ? { allowChats: hasOwn(target, 'allowChats') ? stringList(target.allowChats) : (prior?.target.allowChats ?? []) }
         : {}),
       ...(workflowId ? { workflowId } : {}),
+      ...(workingDirRoot && targetKind === 'turn' ? { workingDirRoot } : {}),
     },
     promptEnvelope: {
       sourceName: typeof promptEnvelope.sourceName === 'string' && promptEnvelope.sourceName.trim()
@@ -393,11 +436,7 @@ function normalizeConnectorInput(
         : prior?.promptEnvelope.headerAllowlist ?? [],
       includeRawText: bool(promptEnvelope.includeRawText, prior?.promptEnvelope.includeRawText ?? false),
       maxBodyBytes: positiveInt(promptEnvelope.maxBodyBytes, prior?.promptEnvelope.maxBodyBytes ?? 256 * 1024, 1, 10 * 1024 * 1024),
-      // A provided string sets/clears the trusted instruction (empty = clear);
-      // when the field is absent entirely, keep whatever the prior had.
-      ...(typeof promptEnvelope.instruction === 'string'
-        ? (promptEnvelope.instruction.trim() ? { instruction: promptEnvelope.instruction.trim().slice(0, 8000) } : {})
-        : prior?.promptEnvelope.instruction ? { instruction: prior.promptEnvelope.instruction } : {}),
+      ...(instruction ? { instruction } : {}),
       // Default off; only persisted when on so existing stores stay byte-identical.
       ...(bool(promptEnvelope.trustPayload, prior?.promptEnvelope.trustPayload === true) ? { trustPayload: true } : {}),
     },
@@ -539,22 +578,21 @@ export async function handleConnectorApi(
   if (req.method === 'POST' && url.pathname === '/api/connectors') {
     try {
       const body = await readJsonBody<any>(req);
-      const providedSecret = typeof body.secret === 'string' && body.secret ? body.secret : undefined;
-      const generatedSecret = providedSecret ? undefined : generateWebhookSecretPlaintext();
-      const record = createWebhookSecret(providedSecret ?? generatedSecret!);
-      const normalized = normalizeConnectorInput(body, { secretRef: record.ref });
+      const secretRef = newWebhookSecretRef();
+      const normalized = normalizeConnectorInput(body, { secretRef, secretWillBeWritten: true });
       if (!normalized.ok) {
-        deleteWebhookSecret(record.ref);
         jsonRes(res, 400, normalizeErrorBody(normalized.error));
         return true;
       }
+      const providedSecret = typeof body.secret === 'string' && body.secret ? body.secret : undefined;
+      const plaintext = providedSecret ?? generateWebhookSecretPlaintext();
+      setWebhookSecret(secretRef, plaintext);
       const connector = upsertConnector(normalized.connector);
-      const plaintext = providedSecret ?? generatedSecret;
       jsonRes(res, 201, {
         ok: true,
         connector,
-        secretRef: record.ref,
-        ...(generatedSecret ? { secret: generatedSecret } : {}),
+        secretRef,
+        ...(!providedSecret ? { secret: plaintext } : {}),
         webhookUrl: publicWebhookUrl(req, connector.id, connector.verify.type === 'token' ? plaintext : undefined),
       });
     } catch (e: any) {

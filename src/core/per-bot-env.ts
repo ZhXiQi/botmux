@@ -37,7 +37,8 @@ const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * botmux-managed flag. Mirrors the worker's injected/redacted keys
  * (BOTMUX_INJECTED_ENV_KEYS + REDACTED_CHILD_ENV_KEYS); kept as a local literal
  * so this stays a dependency-free leaf module. `LARK_APP_` covers both bare
- * creds; `BOTMUX` prefix covers all session-routing keys.
+ * creds; `BOTMUX` prefix covers all session-routing keys except the exact
+ * non-identity configuration exception below.
  */
 const RESERVED_ENV_PREFIXES = ['BOTMUX', 'LARK_APP_'] as const;
 const RESERVED_ENV_KEYS = new Set<string>([
@@ -100,10 +101,19 @@ const RESERVED_ENV_KEYS = new Set<string>([
   'CODEBUDDY_CONFIG_DIR',
   'CLAUDE_CODE_RESUME_TOKEN_THRESHOLD',
   'CJADK_INTERACTIVE',
-  'BOTMUX_TRAEX_OCCUPANT_ID',
-  'BOTMUX_TRAEX_DOMAIN_KEY',
-  'BOTMUX_TRAEX_SNAPSHOT_DIR',
-  'TRAEX_CODE_MODE_HOST_PATH',
+]);
+
+/**
+ * Exact non-identity, non-routing BOTMUX_* keys that an operator may configure
+ * per bot. Do not widen this to a prefix: the reserved prefix remains the
+ * default deny rule for every current and future control-plane key.
+ *
+ * The hosted proxy range is not a credential or an authority marker. Its value
+ * is strictly parsed by lark-tool-runner before opening either listener; an
+ * additional protected-MCP reserved-key list still takes precedence below.
+ */
+const PER_BOT_ALLOWED_BOTMUX_ENV_KEYS = new Set<string>([
+  'BOTMUX_LARK_TOOL_PROXY_PORTS',
 ]);
 
 /** Whether `key` is botmux-controlled and therefore rejected from per-bot env. */
@@ -113,6 +123,7 @@ export function isReservedPerBotEnvKey(
 ): boolean {
   if (additionalReservedKeys.includes(key)) return true;
   if (RESERVED_ENV_KEYS.has(key)) return true;
+  if (PER_BOT_ALLOWED_BOTMUX_ENV_KEYS.has(key)) return false;
   return RESERVED_ENV_PREFIXES.some((p) => key.startsWith(p));
 }
 

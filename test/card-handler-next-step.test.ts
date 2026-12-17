@@ -8,14 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-
-const mocks = vi.hoisted(() => ({
-  dataDir: '',
-  botConfig: { larkAppId: 'cli_app_next', cliId: 'claude-code', replyCardNextStep: true } as Record<string, unknown>,
-  canOperate: vi.fn(() => true),
-  sendWorkerInput: vi.fn(() => true),
-  sendMessage: vi.fn(async () => 'om_chat_notice'),
-}));
+import { mocks } from './helpers/card-handler-next-step-mocks.js';
 
 vi.mock('../src/config.js', () => ({
   config: {
@@ -201,6 +194,16 @@ describe('next-step button click', () => {
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
   });
 
+  it('keeps working when the switch key is absent (default on)', async () => {
+    // Default-ON semantics: a bot that never configured the key must still be
+    // clickable through both the card-handler gate and the real binder gate.
+    delete mocks.botConfig.replyCardNextStep;
+    const { deps } = setup();
+    const result = await click(nextStepClick('默认也能点'), deps);
+    expect(result.toast.type).toBe('info');
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+  });
+
   it('reports a delivery failure in the thread and keeps the button usable', async () => {
     mocks.sendWorkerInput.mockReturnValue(false);
     const { deps, sessionReply } = setup();
@@ -261,6 +264,16 @@ describe('editable Codex next step', () => {
     expect(input.content).toBe('只查 Linux CI 的失败日志');
     expect(sessionReply).toHaveBeenCalledWith(ROOT, expect.stringContaining('只查 Linux CI 的失败日志'), 'text', APP);
     expect((await click(data, deps)).toast.type).toBe('error');
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts an editable suggestion when the switch key is absent (default on)', async () => {
+    delete mocks.botConfig.replyCardNextStep;
+    const { deps } = setup();
+    const { data } = editableClick('默认开也要能提交');
+    const accepted = await handleCardAction(data, deps, APP);
+    expect(accepted?.toast.type).toBe('info');
+    await accepted?.afterAck?.(false);
     expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
   });
 

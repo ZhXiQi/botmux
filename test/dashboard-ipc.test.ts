@@ -7,6 +7,7 @@ import { codexRpcEligible } from '../src/codex-rpc-lifecycle.js';
 import { larkUserNative } from '../src/services/trigger-user-auth.js';
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { validateCodexServiceTier } from '../src/services/codex-service-tier-catalog.js';
+import { WEBHOOK_WORKING_DIR_HEADER } from '../src/services/trigger-types.js';
 
 vi.mock('../src/services/codex-service-tier-catalog.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/services/codex-service-tier-catalog.js')>(),
@@ -16,16 +17,17 @@ vi.mock('../src/services/codex-service-tier-catalog.js', async importOriginal =>
 }));
 import type { ChildProcess } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { promises as fsp, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { ipcRoute, startIpcServer, setLarkAppId, setIpcAuthSecret, setBotRenamer, setBotAvatarChanger, setBotDescriptionManager, setExactChatGrantHandler, setCrossPrincipalInterruptionDisableHandler, setDurableSessionListHandler, setDurableSessionSendHandler, armCoreOnlyReadinessGate, setCoreOnlyReady, __testOnly_resetCoreOnlyReadiness, __testOnly_resetManagedOriginRuntimeAuthState, __testOnly_setNativeSubagentRuntimeNonceStore, type IpcServerHandle,
+  productionWorkflowDraftClarifier,
   __testOnly_agentSwitchBeforePreCloseVerify,
 } from '../src/core/dashboard-ipc-server.js';
 import { rmwBotEntry } from '../src/services/config-store.js';
 import { cliAuthBind, signCliAuth } from '../src/dashboard/auth.js';
-import { dashboardEventBus } from '../src/core/dashboard-events.js';
+import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import * as groupsStore from '../src/services/groups-store.js';
 import * as runAsModule from '../src/core/run-as.js';
 import { invalidateGlobalConfigCache, setGroupOwnerNoticeEnabled } from '../src/global-config.js';
@@ -54,6 +56,12 @@ import * as larkClient from '../src/im/lark/client.js';
 import * as oncallStore from '../src/services/oncall-store.js';
 import { initSessionGroups, registerSessionGroup } from '../src/services/session-groups-store.js';
 import * as sessionStore from '../src/services/session-store.js';
+import type { Session } from '../src/types.js';
+import { sessionContractStore } from '../src/services/session-contract-store.js';
+import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import { createDurableSessionFacade } from '../src/services/durable-session-facade.js';
+import { admitDurableLarkSession, canonicalPrimarySession } from '../src/services/durable-session-primary.js';
+import { registerSessionContractPrimary } from '../src/core/session-contract-primary.js';
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import * as sandboxStore from '../src/services/sandbox-store.js';
 import * as workerPool from '../src/core/worker-pool.js';
@@ -72,11 +80,12 @@ import { botDefaultsPayload } from '../src/dashboard/bot-payload.js';
 import { createTurnResultRuntime, setTurnResultRuntime } from '../src/core/turn-result-runtime.js';
 import { TurnResultStore } from '../src/services/turn-result-store.js';
 import { setDeploymentOwner } from '../src/services/deployment-identity.js';
-import { sessionKey } from '../src/core/types.js';
+import { sessionKey, storedSessionAnchorId } from '../src/core/types.js';
 import { writeRoleComposition, writeRoleFile, writeTeamRoleFile } from '../src/core/role-resolver.js';
 import {
   _allAskIds,
   _resetForTest as resetAskBrokerForTest,
+  listPendingAsks,
   registerAsk,
   setCardDispatcher,
 } from '../src/core/ask-broker.js';
@@ -1576,6 +1585,48 @@ describe('Desktop ask IPC', () => {
     expect(duplicate.status).toBe(409);
     expect(await duplicate.json()).toEqual({ ok: false, error: 'already_settled' });
   });
+
+  it('hides patch-bearing review asks from the desktop pending surface', async () => {
+    setCardDispatcher({ send: async () => ({ messageId: 'om_dashboard_ask' }) });
+    const baseQuestion = {
+      larkAppId: 'app-one',
+      chatId: 'oc-chat',
+      rootMessageId: 'om-root',
+      sessionId: 'session-one',
+      timeoutMs: 30_000,
+    };
+    void registerAsk({
+      ...baseQuestion,
+      questions: [{ prompt: '普通确认？', options: [{ key: 'yes', label: '继续' }], multiSelect: false }],
+    });
+    void registerAsk({
+      ...baseQuestion,
+      questions: [{
+        prompt: '采纳配置变更？',
+        options: [{ key: 'yes', label: '采纳' }],
+        multiSelect: false,
+        diff: '--- a/config.json\n+++ b/config.json\n@@ -1 +1 @@\n-a\n+b\n',
+      }],
+    });
+    // Let both async dispatches settle their bookkeeping.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const [normalId, diffId] = _allAskIds();
+    expect(normalId).toBeTruthy();
+    expect(diffId).toBeTruthy();
+    expect(listPendingAsks()).toHaveLength(2);
+
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const base = `http://127.0.0.1:${handle.port}`;
+    const pendingPath = '/api/asks/pending';
+    const pending = await fetch(`${base}${pendingPath}`, {
+      headers: trustedHostHeaders('GET', pendingPath, handle.port),
+    });
+    expect(pending.status).toBe(200);
+    const body = await pending.json() as { asks: Array<{ askId: string }> };
+    expect(body.asks.map(ask => ask.askId)).toEqual([normalId]);
+    expect(body.asks.some(ask => ask.askId === diffId)).toBe(false);
+  });
 });
 
 describe('POST /api/session-origin/attest', () => {
@@ -1781,6 +1832,27 @@ describe('POST /api/session-origin/attest', () => {
     } finally { fixture.cleanup(); }
   });
 
+  it('attests the owning bot live transport and reflects an apiOnly flip', async () => {
+    const fixture = installManagedOriginFixture();
+    try {
+      registerBot({ larkAppId: 'app-managed-origin', larkAppSecret: 'test-secret' });
+      const bot = getBot('app-managed-origin');
+      setIpcAuthSecret(TEST_IPC_SECRET);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      for (const apiOnly of [false, true]) {
+        bot.config.apiOnly = apiOnly;
+        const nonce = randomBytes(32).toString('hex');
+        const response = await postAttestation(handle.port, {
+          sessionId: fixture.sessionId, channelId: CHANNEL, originCapability: CAPABILITY, nonce,
+        });
+        expect(response.status).toBe(200);
+        const proof = JSON.parse(readFileSync(fixture.proofPath(nonce), 'utf8'));
+        expect(proof.larkTransportEnabled).toBe(!apiOnly);
+        expect(proof.larkAppId).toBe('app-managed-origin');
+      }
+    } finally { fixture.cleanup(); }
+  });
+
   it('separates same-app open-id operation from union-id creator ownership', async () => {
     const fixture = installManagedOriginFixture();
     try {
@@ -1806,6 +1878,72 @@ describe('POST /api/session-origin/attest', () => {
         expect(proof.callerOpenId).toBe('ou_managed_origin_owner');
         expect(proof.larkAppId).toBe('app-managed-origin');
       }
+    } finally { fixture.cleanup(); }
+  });
+
+  it('scopes a callerless cross-chat human verdict to bots invite and re-reads the live allowlist', async () => {
+    const turnId = 'om_cross_chat_managed';
+    const crossChatOrigin = {
+      sourceChatId: 'oc_source', followedChatId: 'oc_followed', followedRootMessageId: 'om_followed_root',
+    };
+    const fixture = installManagedOriginFixture({
+      origin: { turnId, callerOpenId: undefined },
+      ledger: [{
+        dispatchId: 'dispatch-cross-chat', turnId, dispatchAttempt: DISPATCH_ATTEMPT,
+        state: 'prepared', content: 'prompt', deliverySink: 'lark',
+      }],
+    });
+    try {
+      Object.assign(fixture.active.session, {
+        status: 'active', chatId: 'oc_source', rootMessageId: 'om_source_root', scope: 'chat', chatType: 'group',
+        replyTargets: { [turnId]: {
+          updatedAt: '2026-12-10T00:00:00.000Z', senderOpenId: 'ou_cross_chat_owner',
+          participants: [{ openId: 'ou_cross_chat_owner', isBot: false }], crossChatOrigin,
+        } },
+        turnReplyContexts: { [turnId]: {
+          target: { mode: 'plain', chatId: 'oc_source' }, crossChatOrigin,
+        } },
+      });
+      registerBot({ larkAppId: 'app-managed-origin', larkAppSecret: 'test-secret',
+        allowedUsers: ['ou_cross_chat_owner'] });
+      const bot = getBot('app-managed-origin');
+      bot.resolvedAllowedUsers = ['ou_cross_chat_owner'];
+      setIpcAuthSecret(TEST_IPC_SECRET);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const attest = async () => {
+        const nonce = randomBytes(32).toString('hex');
+        const response = await postAttestation(handle!.port, {
+          sessionId: fixture.sessionId, channelId: CHANNEL, originCapability: CAPABILITY, nonce,
+          // Request-body identity is deliberately ignored.
+          callerOpenId: 'ou_forged', botsInviteCrossChat: { operator: { ok: true } },
+        });
+        expect(response.status).toBe(200);
+        return JSON.parse(readFileSync(fixture.proofPath(nonce), 'utf8'));
+      };
+
+      const allowed = await attest();
+      expect(allowed).not.toHaveProperty('callerOpenId');
+      expect(allowed.scheduleOperator).toEqual({ ok: false, error: 'caller_not_allowed' });
+      expect(allowed.botsInviteCrossChat).toEqual({
+        callerOpenId: 'ou_cross_chat_owner', crossChatOrigin, operator: { ok: true },
+      });
+
+      bot.resolvedAllowedUsers = [];
+      expect((await attest()).botsInviteCrossChat.operator).toEqual({ ok: false, error: 'caller_not_allowed' });
+
+      fixture.active.session.replyTargets[turnId].participants = [{ openId: 'ou_cross_chat_owner', isBot: true }];
+      expect(await attest()).not.toHaveProperty('botsInviteCrossChat');
+
+      // A cross-chat envelope can overtake an already-running callerless
+      // scheduled execution while preserving that execution's identity. The
+      // human who opened the new envelope must not authorize the old subject.
+      fixture.active.session.replyTargets[turnId].participants = [{ openId: 'ou_cross_chat_owner', isBot: false }];
+      bot.resolvedAllowedUsers = ['ou_cross_chat_owner'];
+      fixture.active.managedTurnOrigin.identityTurnId = 'schedule:deadbeef:12345678-1234-1234-1234-123456789abc';
+      const overtaken = await attest();
+      expect(overtaken.turnId).toBe(turnId);
+      expect(overtaken).not.toHaveProperty('callerOpenId');
+      expect(overtaken).not.toHaveProperty('botsInviteCrossChat');
     } finally { fixture.cleanup(); }
   });
 
@@ -2114,6 +2252,53 @@ describe('GET /api/bot-default-oncall — oncall chat counts', () => {
       const body2 = await (await fetch(`http://127.0.0.1:${handle.port}/api/bot-default-oncall`)).json();
       expect(body2).toMatchObject({ oncallChatCount: 1, oncallSharedChatCount: 0, allowedChatGroupsCount: 0 });
     } finally {
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('counts live input held behind native rename in pendingTurnCount without changing residency', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-rename-backlog-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test-rename-backlog-app';
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    const previousRegistry = workerPool.getActiveSessionsRegistry();
+    const worker = { killed: false, connected: true } as any;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      process.env.SESSION_DATA_DIR = dir;
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId, larkAppSecret: 'secret', cliId: 'traex',
+      }]));
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+      setLarkAppId(appId);
+      const ds = {
+        session: {
+          sessionId: 'rename-hold', rootMessageId: 'om_root', chatId: 'oc_chat',
+          title: 'A/B、C', status: 'active', createdAt: new Date().toISOString(), cliId: 'traex',
+        },
+        worker, workerPort: null, workerToken: null, larkAppId: appId,
+        chatId: 'oc_chat', chatType: 'group', scope: 'thread', spawnedAt: Date.now(),
+        lastMessageAt: Date.now(), hasHistory: true, lastScreenStatus: 'idle',
+      } as any;
+      workerPool.setActiveSessionsRegistry(new Map([['rename-hold', ds]]));
+      workerPool.recordWorkerCliInputBacklog(worker, { pending: true });
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+
+      const read = async () => (await (await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`)).json());
+      expect(await read()).toMatchObject({ pendingTurnCount: 1, residentSessionCount: 1 });
+
+      workerPool.recordWorkerCliInputBacklog(worker, { pending: false });
+      expect(await read()).toMatchObject({ pendingTurnCount: 0, residentSessionCount: 1 });
+    } finally {
+      workerPool.recordWorkerCliInputBacklog(worker, { pending: false });
+      workerPool.setActiveSessionsRegistry(previousRegistry);
       if (handle) await handle.close();
       handle = null;
       if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
@@ -2844,6 +3029,69 @@ describe('PUT /api/bot-card-prefs — streaming card auto title (streamingCardAu
   });
 });
 
+describe('PUT /api/bot-card-prefs — closed card privacy', () => {
+  it('rejects malformed values atomically, persists both choices and returns them after card-off', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-closed-privacy-'));
+    const path = join(dir, 'bots.json');
+    const appId = 'test-closed-privacy-app';
+    const previous = process.env.BOTS_CONFIG;
+    const fields = ['hideClosedCardWorkingDir', 'hideClosedCardResumeCommand'] as const;
+    let releaseWrite = () => {};
+    try {
+      process.env.BOTS_CONFIG = path;
+      writeFileSync(path, JSON.stringify([{ larkAppId: appId, larkAppSecret: 'fixture', cliId: 'codex' }]));
+      loadBotConfigs().forEach(registerBot);
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const put = (body: unknown) => fetch(`${base}/api/bot-card-prefs`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const read = () => JSON.parse(readFileSync(path, 'utf8'))[0];
+      expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+        .toMatchObject({ hideClosedCardWorkingDir: false, hideClosedCardResumeCommand: false });
+      for (const field of fields) {
+        const before = read();
+        const bad = await put({ hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true, [field]: 'true' });
+        expect(bad.status).toBe(400);
+        expect(read()).toEqual(before);
+      }
+      let entered!: () => void;
+      const reached = new Promise<void>(resolve => { entered = resolve; });
+      const held = new Promise<void>(resolve => { releaseWrite = resolve; });
+      const rename = fsp.rename;
+      const renameSpy = vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
+        if (String(to) === path) { entered(); await held; }
+        return rename(from, to);
+      });
+      const saving = put({ hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true });
+      await reached;
+      expect(await (await fetch(`${base}/api/bot-default-oncall`)).json()).toMatchObject({ cardVisibilityWritePending: true });
+      releaseWrite();
+      const saved = await saving;
+      renameSpy.mockRestore();
+      expect(saved.status).toBe(200);
+      expect(await saved.json()).toMatchObject({ hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true });
+      expect(read()).toMatchObject({ hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true });
+      expect(read()).not.toHaveProperty('cardVisibilityWritePending');
+      expect(await (await fetch(`${base}/api/bot-default-oncall`)).json()).toMatchObject({ cardVisibilityWritePending: false });
+      expect((await put({ disableStreamingCard: true })).status).toBe(200);
+      expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+        .toMatchObject({ disableStreamingCard: true, hideClosedCardWorkingDir: true, hideClosedCardResumeCommand: true });
+      expect((await put({ hideClosedCardWorkingDir: false })).status).toBe(200);
+      expect(read()).not.toHaveProperty('hideClosedCardWorkingDir');
+      expect(read().hideClosedCardResumeCommand).toBe(true);
+    } finally {
+      releaseWrite();
+      await handle?.close();
+      handle = null;
+      if (previous === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('PUT /api/bot-card-prefs — goal status card', () => {
   it('is default-off and persists only the explicit on value', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-goal-card-'));
@@ -3460,6 +3708,17 @@ describe('PUT /api/bot-reply-delivery — 最终回复投递方式', () => {
       expect(initial).toMatchObject({ replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: false });
       expect('replyDelivery' in persisted(configPath)).toBe(false);
     }, { sandbox: 'oncall' });
+  });
+
+  it.each(['opencode', 'opencode2'])('%s + oncall + custom XDG_DATA_HOME：GET 回 send/unsupported，PUT transcript 不落盘', async cliId => {
+    await withBot(cliId, async (base, configPath) => {
+      const initial = await (await fetch(`${base}/api/bot-default-oncall`)).json();
+      expect(initial).toMatchObject({ replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: false });
+      const rejected = await put(base, 'transcript');
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({ ok: false, error: 'reply_delivery_unsupported' });
+      expect('replyDelivery' in persisted(configPath)).toBe(false);
+    }, { sandbox: 'oncall', env: { XDG_DATA_HOME: '/custom/data' } });
   });
 
   it('antigravity（无转写采集）: GET 缺省 send、开关 unsupported', async () => {
@@ -5975,6 +6234,34 @@ describe('GET /api/sessions', () => {
     expect(Array.isArray(body.sessions)).toBe(true);
   });
 
+  it('adds taskStatus only when include=taskStatus is requested', async () => {
+    process.env.BOTMUX_COORDINATION_MODE = 'primary';
+    const deliveredAt = 1_800_000_000_000;
+    setDurableSessionListHandler(async () => [{
+      sessionId: 'session-task-status',
+      chatId: 'oc_chat',
+      rootMessageId: 'om_root',
+      scope: 'thread',
+      title: 'Task status include',
+      status: 'active',
+      createdAt: new Date(deliveredAt - 60_000).toISOString(),
+      lastMessageAt: new Date(deliveredAt - 30_000).toISOString(),
+      larkAppId: 'cli_test',
+      lastTurn: { turnId: 't1', outcome: 'delivered', at: deliveredAt, summary: 'done' },
+    } as any]);
+    workerPool.setActiveSessionsRegistry(new Map());
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+
+    const plain = await (await fetch(`http://127.0.0.1:${handle.port}/api/sessions`)).json();
+    expect(plain.sessions[0]).not.toHaveProperty('taskStatus');
+
+    const included = await (await fetch(`http://127.0.0.1:${handle.port}/api/sessions?include=taskStatus`)).json();
+    expect(included.sessions[0]).toMatchObject({
+      sessionId: 'session-task-status',
+      taskStatus: { kind: 'delivered', at: deliveredAt, summary: 'done' },
+    });
+  });
+
   it('does not scan transcripts while composing the bulk sessions list', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-token-list-'));
     const prevConfigDataDir = config.session.dataDir;
@@ -6089,6 +6376,7 @@ describe('GET /api/sessions', () => {
         .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
         .map(event => event.body.patch);
       expect(closePatches.some(patch => patch?.status === 'closed' && patch.restoreFailed === null)).toBe(true);
+      events.length = 0;
 
       const resumeRes = await fetch(`${base}/sessions/${row.sessionId}/resume`, {
         method: 'POST',
@@ -6098,15 +6386,13 @@ describe('GET /api/sessions', () => {
       expect(resumeRes.status).toBe(200);
       expect(await resumeRes.json()).toMatchObject({ ok: true });
 
-      // The resume patches must explicitly drop the client-side marker: the
-      // browser store shallow-merges session.update patches, so omitting the
-      // key would leave restoreFailed:true and the label would reappear once
-      // status flips back to active.
-      const resumePatches = events
-        .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
-        .map(event => event.body.patch)
-        .filter(patch => patch?.status === 'active');
-      expect(resumePatches.some(patch => patch.restoreFailed === null)).toBe(true);
+      // Resume upserts the full live row, which replaces the closed row in the
+      // browser store and must not carry the restore-failure marker.
+      const resumeRows = events
+        .filter(event => event.type === 'session.spawned' && event.body?.session?.sessionId === row.sessionId)
+        .map(event => event.body.session);
+      expect(resumeRows).toContainEqual(expect.objectContaining({ status: 'dormant' }));
+      expect(resumeRows.some(resumed => 'restoreFailed' in resumed)).toBe(false);
 
       // After resume the session is registered as a live runtime row and the
       // detail projection carries no failure marker.
@@ -6479,6 +6765,21 @@ describe('POST /api/sessions/:sessionId/rename', () => {
 });
 
 describe('POST /api/sessions/:sessionId/close', () => {
+  it('admin recovery requires a host signature and an exact token; stale receipts do not stop a session', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const path = '/api/sessions/nonexistent/close';
+    const url = `http://127.0.0.1:${handle.port}${path}`;
+    expect((await fetch(url, {method:'POST', body:JSON.stringify({executionCapacityRecovery:{token:'stale'}})})).status).toBe(403);
+    const malformed = await fetch(url, {method:'POST', headers:trustedHostHeaders('POST',path,handle.port),
+      body:JSON.stringify({executionCapacityRecovery:{}})});
+    expect(malformed.status).toBe(400);
+    const result = await fetch(url, {method:'POST', headers:trustedHostHeaders('POST',path,handle.port),
+      body:JSON.stringify({executionCapacityRecovery:{token:'stale'}})});
+    expect(result.status).toBe(200);
+    expect((await result.json()).capacityRecovery?.released).toBe(false);
+  });
+
   it('returns 200 with ok=true even when session does not exist (idempotent)', async () => {
     setIpcAuthSecret(TEST_IPC_SECRET);
     handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
@@ -6551,6 +6852,7 @@ describe('POST /api/sessions/:sessionId/durable-send', () => {
 
   it('fails closed when the durable handler is unavailable', async () => {
     const active = {
+      larkAppId: 'cli_test',
       session: { sessionId: 'session-durable-send', status: 'active' },
     } as any;
     const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(active);
@@ -7967,6 +8269,8 @@ describe('POST /api/sessions/:sessionId/resume', () => {
     const prevConfigDataDir = config.session.dataDir;
     const registry = new Map<string, any>();
     const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => {});
+    const events: DashboardEvent[] = [];
+    const off = dashboardEventBus.subscribe(event => events.push(event));
     try {
       config.session.dataDir = dataDir;
       sessionStore.init('test-app');
@@ -7991,7 +8295,25 @@ describe('POST /api/sessions/:sessionId/resume', () => {
       expect(body).toMatchObject({ ok: true, sessionId: session.sessionId, wake: false });
       expect(registry.get(sessionKey('om_resume', ''))?.session.sessionId).toBe(session.sessionId);
       expect(forkSpy).not.toHaveBeenCalled();
+
+      const detail = await requestJson(handle.port, `/api/sessions/${session.sessionId}`);
+      expect(detail.json?.session).toMatchObject({ status: 'dormant' });
+      // The live row must match the snapshot: no worker means dormant, and the
+      // closed row's closedAt-based lastMessageAt must not survive the upsert.
+      const rows = events.flatMap(event => event.type === 'session.spawned' && event.body.session?.sessionId === session.sessionId
+        ? [event.body.session]
+        : []);
+      expect(rows).toHaveLength(1);
+      expect(detail.json.session.lastMessageAt).toEqual(expect.any(Number));
+      expect(rows[0]).toMatchObject({
+        status: detail.json.session.status,
+        lastMessageAt: detail.json.session.lastMessageAt,
+      });
+      expect(rows[0].closedAt).toBeUndefined();
+      expect(events.some(event => event.type === 'session.update' && event.body.sessionId === session.sessionId
+        && event.body.patch?.status !== undefined)).toBe(false);
     } finally {
+      off();
       forkSpy.mockRestore();
       workerPool.setActiveSessionsRegistry(new Map());
       sessionStore.init('test-app');
@@ -9477,6 +9799,53 @@ describe('schedule dedicated task execution position', () => {
 });
 
 describe('POST /api/schedules execution position', () => {
+  describe('personal schedule API', () => {
+    afterEach(() => {
+      vi.mocked(scheduler.addTask).mockRestore();
+      vi.mocked(larkClient.resolveAllowedUsersWithMap).mockRestore();
+    });
+    it('returns personal recipients after creating a task without a group binding', async () => {
+      setLarkAppId('cli_schedule_test');
+      vi.spyOn(larkClient, 'resolveAllowedUsersWithMap').mockResolvedValue({
+        map: new Map([['alice@example.com', 'ou_alice'], ['ou_bob', 'ou_bob']]),
+        resolved: ['ou_alice', 'ou_bob'],
+      } as any);
+      vi.spyOn(scheduler, 'addTask').mockImplementation((params: any) => ({
+        ...params, id: 'abcdef12', parsed: { kind: 'interval', minutes: 30, display: 'every 30m' },
+        enabled: true, createdAt: new Date().toISOString(), deliver: 'origin',
+      }));
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/schedules`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Personal report', schedule: 'every 30m', prompt: 'Generate report',
+          workingDir: process.cwd(), executionPosition: 'task',
+          resultDelivery: { users: ['alice@example.com', 'ou_bob'], chats: [] } }),
+      });
+      expect(res.status).toBe(200);
+      const created = (await res.json()).task;
+      expect(created).toMatchObject({ chatId: 'schedule-private', executionPosition: 'task',
+        resultDelivery: { users: ['alice@example.com', 'ou_bob'], chats: [] } });
+      expect(created.feishuChatLink).toBeFalsy();
+    });
+
+    it('refuses personal creation before saving when a recipient cannot be resolved by the selected bot', async () => {
+      setLarkAppId('cli_schedule_test');
+      vi.spyOn(larkClient, 'resolveAllowedUsersWithMap').mockResolvedValue({ map: new Map(), resolved: [] } as any);
+      const addSpy = vi.spyOn(scheduler, 'addTask');
+      addSpy.mockClear();
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/schedules`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Personal report', schedule: 'every 30m', prompt: 'Generate report',
+          workingDir: process.cwd(), resultDelivery: { users: ['ou_unresolved'], chats: [] } }),
+      });
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toBe('schedule_result_user_unresolved');
+      expect(addSpy).not.toHaveBeenCalled();
+    });
+
+  });
+
   it('returns protected precondition values to management across create, keep, pause, replace, resume, and clear', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-schedule-precondition-'));
     const previousDataDir = config.session.dataDir;
@@ -9540,12 +9909,18 @@ describe('POST /api/schedules execution position', () => {
         body: JSON.stringify({ name: '带门禁巡检（已编辑）' }),
       });
       expect(ordinaryEditResponse.status).toBe(200);
-      expect((await ordinaryEditResponse.json()).task).toMatchObject({
+      const ordinaryEdited = (await ordinaryEditResponse.json()).task;
+      expect(ordinaryEdited).toMatchObject({
         name: '带门禁巡检（已编辑）',
         hasPrecondition: true,
         preconditionEnabled: true,
         preconditionSource: 'inline',
         preconditionScript: 'printf 1',
+      });
+      expect(preconditionEvents.filter(event => event.type === 'schedule.updated'
+        && Object.hasOwn(event.body.patch, 'personalRunAuthorizationTaskKey')).at(-1)?.body.patch).toEqual({
+        personalRunAuthorizationTaskKey: ordinaryEdited.personalRunAuthorizationTaskKey,
+        personalRunAuthorizationMode: null,
       });
       expect(resolveSchedulePrecondition(scheduleStore.getTask(created.id, appId)!, appId)).toMatchObject({
         kind: 'configured',
@@ -12961,6 +13336,7 @@ describe('GET /api/groups (Phase B)', () => {
       serialInput: false,
       idleClose: { enabled: false, duration: 1, unit: 'days' },
       replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+      mentionMode: 'always',
       firstSeenAt: null,
       hasRole: false,
       hasMessageListener: false,
@@ -13005,6 +13381,7 @@ describe('GET /api/groups (Phase B)', () => {
         serialInput: false,
         idleClose: { enabled: false, duration: 1, unit: 'days' },
         replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+        mentionMode: 'always',
         firstSeenAt: null,
         hasRole: false,
         hasMessageListener: false,
@@ -13055,6 +13432,7 @@ describe('GET /api/groups (Phase B)', () => {
         serialInput: false,
         idleClose: { enabled: false, duration: 1, unit: 'days' },
         replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+        mentionMode: 'always',
         firstSeenAt: null,
         hasRole: false,
         hasMessageListener: false,
@@ -13095,6 +13473,7 @@ describe('GET /api/groups (Phase B)', () => {
         serialInput: false,
         idleClose: { enabled: false, duration: 1, unit: 'days' },
         replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+        mentionMode: 'always',
         firstSeenAt: null,
         hasRole: false,
         hasMessageListener: false,
@@ -13148,6 +13527,7 @@ describe('GET /api/groups (Phase B)', () => {
           serialInput: false,
           idleClose: { enabled: false, duration: 1, unit: 'days' },
           replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+          mentionMode: 'always',
           firstSeenAt: null,
           hasRole: false,
           hasMessageListener: false,
@@ -13168,6 +13548,7 @@ describe('GET /api/groups (Phase B)', () => {
           serialInput: false,
           idleClose: { enabled: false, duration: 1, unit: 'days' },
           replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+          mentionMode: 'always',
           firstSeenAt: null,
           hasRole: false,
           hasMessageListener: false,
@@ -13188,6 +13569,7 @@ describe('GET /api/groups (Phase B)', () => {
           serialInput: false,
           idleClose: { enabled: false, duration: 1, unit: 'days' },
           replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+          mentionMode: 'always',
           firstSeenAt: null,
           hasRole: false,
           hasMessageListener: false,
@@ -14023,7 +14405,7 @@ describe('role profile IPC routes', () => {
         sender: { id: 'ou_allowed', sender_type: 'user', sender_name: '张三' },
       },
     ]);
-    const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const inChatSpy = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
     const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
     const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
     const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => {});
@@ -14079,6 +14461,92 @@ describe('role profile IPC routes', () => {
     }
   });
 
+  it('keeps unverified preview history out of human creator identity', async () => {
+    setLarkAppId('cli_listener_run');
+    sessionStore.init('cli_listener_run');
+    registerBot({
+      larkAppId: 'cli_listener_run',
+      larkAppSecret: 'secret',
+      cliId: 'codex',
+      workingDir: process.cwd(),
+      executionConcurrency: { enabled: true },
+    });
+    const activeSessions = new Map<string, any>();
+    const now = Date.now();
+    const historySpy = vi.spyOn(larkClient, 'listChatMessagesUntil').mockResolvedValue([
+      {
+        message_id: 'om_match_run',
+        create_time: String(now - 5_000),
+        msg_type: 'text',
+        body: { content: JSON.stringify({ text: 'CPU 告警' }) },
+        sender: { id: 'ou_allowed', sender_type: 'user', sender_name: '张三' },
+      },
+    ]);
+    const inChatSpy = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
+    const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
+    const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
+    const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => true);
+    try {
+      workerPool.setActiveSessionsRegistry(activeSessions);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const res = await fetch(`${base}/api/message-listeners/oc_alerts/run-preview`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          limit: 5,
+          listener: {
+            enabled: true,
+            prompt: '分析告警',
+            senderPolicy: {
+              mode: 'include_only',
+              includeSenderOpenIds: ['ou_allowed'],
+              includeSenderTypes: ['user'],
+            },
+            messagePolicy: { includeMsgTypes: ['text'], scope: 'top_level' },
+          },
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.ok, JSON.stringify(body.results)).toBe(true);
+      expect(body.runId).toMatch(/^mlrp_/);
+      expect(body.matches).toHaveLength(1);
+      expect(body.matches[0].messageId).toBe('om_match_run');
+      expect(body.matches[0].messageText).toBe('CPU 告警');
+      expect(body.results).toHaveLength(1);
+      expect(body.results[0]).toMatchObject({
+        messageId: 'om_match_run',
+        ok: true,
+        action: 'queued',
+        state: 'triggered',
+      });
+      expect(body.results[0].runId).toMatch(/^mlrp_/);
+      expect(body.results[0].triggerId).toMatch(/^mlrp_turn_/);
+      expect(body.results[0].runId).toBe(body.runId);
+      expect(messageChatSpy).toHaveBeenCalledWith('cli_listener_run', 'om_match_run');
+      expect(forkSpy).toHaveBeenCalledTimes(1);
+      expect(forkSpy.mock.calls[0][2]).toMatch(/^mlrp_turn_/);
+      const created = forkSpy.mock.calls[0][0].session;
+      // A service-selected preview has no authenticated birth event. Its
+      // historical human is context only: retain the explicit capped alarm
+      // rather than inventing a Dashboard-to-person identity bridge.
+      expect(created.creatorOpenId).toBeUndefined();
+      expect(created.creatorBirth).toMatchObject({ kind: 'unattributed', alarm: 'run_preview_history_is_not_birth_event' });
+      const persisted = sessionStore.getSession(created.sessionId);
+      expect(persisted?.creatorOpenId).toBeUndefined();
+      expect(persisted?.creatorBirth).toEqual(created.creatorBirth);
+    } finally {
+      workerPool.setActiveSessionsRegistry(new Map());
+      forkSpy.mockRestore();
+      messageChatSpy.mockRestore();
+      chatModeSpy.mockRestore();
+      inChatSpy.mockRestore();
+      historySpy.mockRestore();
+    }
+  });
+
   it('isolates silent run-preview tasks and preserves completion before trigger returns', async () => {
     const appId = 'cli_listener_silent_run';
     setLarkAppId(appId);
@@ -14091,7 +14559,7 @@ describe('role profile IPC routes', () => {
       message_id: 'om_silent_source', create_time: String(Date.now() - 5_000), msg_type: 'text',
       body: { content: JSON.stringify({ text: 'CPU alert' }) }, sender: { id: 'ou_sender', sender_type: 'user' },
     }]);
-    const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const inChatSpy = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
     const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
     const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
     const topicSpy = vi.spyOn(larkClient, 'sendMessage');
@@ -14159,7 +14627,7 @@ describe('role profile IPC routes', () => {
         mentions: [{ key: '@_user_1', id: recipient, id_type: 'open_id', name: 'bot' }],
       },
     ]);
-    const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const inChatSpy = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
     const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
     const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
     const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => {});
@@ -14227,7 +14695,7 @@ describe('role profile IPC routes', () => {
         sender: { id: 'ou_allowed', sender_type: 'user', sender_name: '张三' },
       },
     ]);
-    const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const inChatSpy = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
     const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
     const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
     const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => {});
@@ -14285,7 +14753,7 @@ describe('role profile IPC routes', () => {
         sender: { id: 'ou_allowed', sender_type: 'user', sender_name: '张三' },
       },
     ]);
-    const inChatSpy = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const inChatSpy = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
     const chatModeSpy = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('topic');
     const messageChatSpy = vi.spyOn(larkClient, 'getMessageChatId').mockResolvedValue('oc_alerts');
     const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => {});
@@ -14782,6 +15250,199 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
     if (handle) { await handle.close(); handle = null; }
   });
 
+  it('recovers a committed final answer on a cold trigger-result poll', async () => {
+    const previousDataDir = config.session.dataDir;
+    const dataDir = mkdtempSync(join(tmpdir(), 'async-result-repair-'));
+    config.session.dataDir = dataDir;
+    const ref = { appId: 'cli_repair', sessionId: 'repair-session' };
+    setLarkAppId(ref.appId);
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    const session = vi.spyOn(sessionStore, 'getSession').mockReturnValue({
+      sessionId: ref.sessionId, larkAppId: ref.appId, status: 'active',
+    } as Session);
+    try {
+      const contracts = sessionContractStore(dataDir, ref.appId);
+      contracts.ensure(ref);
+      const admit = (turnId: string, attempt?: number) => {
+        asyncTriggerStore.recordPending(ref.sessionId, turnId, 1000, ref.appId);
+        return contracts.admitExecution(ref, turnId, attempt).ref;
+      };
+      const done = admit('done', 1);
+      const ambiguous = admit('retry', 1);
+      contracts.admitExecution(ref, 'retry', 2);
+      asyncTriggerStore.recordPending(ref.sessionId, 'parked', 1000, ref.appId);
+      asyncTriggerStore.recordSteerParked(ref.sessionId, 'parked', 'done', 1100, ref.appId);
+      const partial = admit('partial');
+      for (const execution of [done, ambiguous, partial]) {
+        contracts.apply(ref, { type: 'execution_output', execution,
+          output: { availability: 'available', content: execution.turnId + ' answer',
+            completeness: execution === partial ? 'partial' : 'final' } });
+        contracts.apply(ref, { type: 'execution_terminal', execution, status: 'succeeded', evidence: 'native_terminal' });
+      }
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const path = '/api/sessions/repair-session/trigger-result';
+      const poll = async (turnId: string) => {
+        const response = await fetch(`http://127.0.0.1:${handle!.port}${path}?triggerId=${turnId}`, {
+          headers: trustedHostHeaders('GET', path, handle!.port),
+        });
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      for (const turnId of ['retry', 'partial']) expect(await poll(turnId)).toMatchObject({ state: 'running' });
+      expect(await poll('parked')).toMatchObject({ state: 'completed', output: { content: 'done answer' } });
+      const result = await poll('done');
+      expect(result).toMatchObject({ state: 'completed', triggerId: 'done', output: { content: 'done answer' } });
+      expect(asyncTriggerStore.lookupStrict(ref.sessionId, 'done')?.result).toMatchObject({
+        status: 'completed', content: 'done answer', createdAt: 1000,
+      });
+      expect(await poll('done')).toEqual(result);
+      expect(asyncTriggerStore.lookupStrict(ref.sessionId)?.triggerId).toBe('partial');
+    } finally {
+      session.mockRestore();
+      config.session.dataDir = previousDataDir;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['fresh', 'turn'] as const)('recovers a canonical primary %s answer on a cold poll without a lease', async kind => {
+    const previousDataDir = config.session.dataDir;
+    const dataDir = mkdtempSync(join(tmpdir(), `async-primary-${kind}-repair-`));
+    config.session.dataDir = dataDir;
+    const ref = { appId: `cli_primary_${kind}_repair`, sessionId: `primary-${kind}-repair-session` };
+    const turnId = `${kind}-committed-turn`;
+    const canonicalContent = `canonical ${kind} answer`;
+    const workflowTurnId = `${kind}-workflow-turn`;
+    const workflowContent = `canonical ${kind} workflow answer`;
+    setLarkAppId(ref.appId);
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    const contracts = sessionContractStore(dataDir, ref.appId);
+    contracts.ensure(ref);
+    if (kind === 'turn') {
+      const previous = contracts.admitExecution(ref, 'previous-committed-turn').ref;
+      contracts.apply(ref, { type: 'execution_output', execution: previous,
+        output: { availability: 'available', content: 'previous answer', completeness: 'final' } });
+      contracts.apply(ref, { type: 'execution_terminal', execution: previous, status: 'succeeded', evidence: 'native_terminal' });
+    }
+    // This is the local Session mirror left behind when the old process exited
+    // after the canonical commit but before updating its in-memory checkpoint.
+    const staleSessionSnapshot = contracts.snapshot(ref);
+    for (const [id, content] of [[turnId, canonicalContent], [workflowTurnId, workflowContent]] as const) {
+      const execution = contracts.admitExecution(ref, id).ref;
+      contracts.apply(ref, { type: 'execution_output', execution,
+        output: { availability: 'available', content, completeness: 'final' } });
+      contracts.apply(ref, { type: 'execution_terminal', execution, status: 'succeeded', evidence: 'native_terminal' });
+    }
+    const canonicalSnapshot = contracts.snapshot(ref);
+    // A primary recovery must not substitute divergent local execution rows.
+    for (const [id, content] of [[turnId, canonicalContent], [workflowTurnId, workflowContent]] as const) {
+      const execution = contracts.admitExecution(ref, id).ref;
+      contracts.apply(ref, { type: 'execution_output', execution,
+        output: { availability: 'available', content: content.replace('canonical', 'local'), completeness: 'final' } });
+    }
+
+    const baseSession = {
+      sessionId: ref.sessionId, larkAppId: ref.appId, status: 'active', chatId: `oc_primary_${kind}`,
+      rootMessageId: `om_primary_${kind}`, scope: 'thread', chatType: 'group', title: `${kind} primary repair`,
+      createdAt: new Date(1000).toISOString(),
+    } as const;
+    const coordinator = new SqliteDurableCoordinationStore(join(dataDir, 'primary.sqlite'));
+    const facade = createDurableSessionFacade({ store: coordinator, ownerId: `old-${kind}` });
+    const session = vi.spyOn(sessionStore, 'getSession').mockReturnValue({
+      ...baseSession, sessionRuntimeContract: staleSessionSnapshot,
+    } as Session);
+    try {
+      await admitDurableLarkSession({ facade,
+        message: { eventType: 'lark.im.message.receive_v1', eventId: `im.message.receive_v1:${ref.appId}:om_primary_${kind}`,
+          partitionKey: `lark-message-routing:${ref.appId}:oc_primary_${kind}`, larkAppId: ref.appId,
+          messageId: `om_primary_${kind}`, attempts: 1, data: {} },
+        session: { ...baseSession, sessionRuntimeContract: canonicalSnapshot } as Session });
+      registerSessionContractPrimary(ref.appId, facade, () => {}, coordinator);
+      const canonical = canonicalPrimarySession(await coordinator.readSession(
+        sessionKey(storedSessionAnchorId(baseSession), ref.appId)));
+      const committed = canonical?.sessionRuntimeContract?.tables.entities
+        .map(row => JSON.parse(String(row.value)))
+        .find(value => value.ref?.turnId === turnId);
+      expect(committed).toMatchObject({ phase: 'succeeded', output: { content: canonicalContent } });
+
+      // No fresh idempotencyKey or turnIdempotencyKey lease exists: polling is
+      // the only path that can recover these committed answers.
+      asyncTriggerStore.recordPending(ref.sessionId, turnId, 1000, ref.appId);
+      asyncTriggerStore.recordPending(ref.sessionId, workflowTurnId, 1001, ref.appId);
+
+      // The synchronous workflow poller must schedule its own canonical repair;
+      // do not let an earlier HTTP poll mask the old bypass.
+      expect(productionWorkflowDraftClarifier().result(ref.sessionId, workflowTurnId))
+        .toMatchObject({ state: 'running' });
+      await vi.waitFor(() => {
+        expect(productionWorkflowDraftClarifier().result(ref.sessionId, workflowTurnId))
+          .toMatchObject({ state: 'completed', content: workflowContent });
+      }, { timeout: 2000, interval: 10 });
+
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const path = `/api/sessions/${ref.sessionId}/trigger-result`;
+      const poll = async () => {
+        const response = await fetch(`http://127.0.0.1:${handle!.port}${path}?triggerId=${turnId}`, {
+          headers: trustedHostHeaders('GET', path, handle!.port),
+        });
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      const result = await poll();
+      expect(result).toMatchObject({ state: 'completed', triggerId: turnId, output: { content: canonicalContent } });
+      expect(asyncTriggerStore.lookupStrict(ref.sessionId, turnId)?.result).toMatchObject({
+        status: 'completed', content: canonicalContent, createdAt: 1000,
+      });
+      expect(await poll()).toEqual(result);
+    } finally {
+      session.mockRestore();
+      config.session.dataDir = previousDataDir;
+      await facade.stop();
+      await coordinator.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers completed-empty only for a deliberate empty final output', async () => {
+    const previousDataDir = config.session.dataDir;
+    const dataDir = mkdtempSync(join(tmpdir(), 'async-empty-final-repair-'));
+    config.session.dataDir = dataDir;
+    const ref = { appId: 'cli_empty_final_repair', sessionId: 'empty-final-repair-session' };
+    setLarkAppId(ref.appId);
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    const contracts = sessionContractStore(dataDir, ref.appId);
+    contracts.ensure(ref);
+    for (const [turnId, availability] of [['empty', 'empty'], ['unavailable', 'unavailable']] as const) {
+      const execution = contracts.admitExecution(ref, turnId).ref;
+      contracts.apply(ref, { type: 'execution_output', execution,
+        output: { availability, content: '', completeness: 'final' } });
+      contracts.apply(ref, { type: 'execution_terminal', execution, status: 'succeeded', evidence: 'native_terminal' });
+      asyncTriggerStore.recordPending(ref.sessionId, turnId, 1000, ref.appId);
+    }
+    const session = vi.spyOn(sessionStore, 'getSession').mockReturnValue({
+      sessionId: ref.sessionId, larkAppId: ref.appId, status: 'active',
+    } as Session);
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const path = `/api/sessions/${ref.sessionId}/trigger-result`;
+      const poll = async (turnId: string) => {
+        const response = await fetch(`http://127.0.0.1:${handle!.port}${path}?triggerId=${turnId}`, {
+          headers: trustedHostHeaders('GET', path, handle!.port),
+        });
+        expect(response.status).toBe(200);
+        return response.json();
+      };
+      expect(await poll('empty')).toMatchObject({ state: 'completed', output: { content: '' } });
+      expect(asyncTriggerStore.lookupStrict(ref.sessionId, 'empty')?.result).toMatchObject({
+        status: 'completed', content: '',
+      });
+      expect(await poll('unavailable')).toMatchObject({ state: 'running' });
+    } finally {
+      session.mockRestore();
+      config.session.dataDir = previousDataDir;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('supersedes exact pending triggers through authenticated IPC and converges the next poll', async () => {
     const previousDataDir = config.session.dataDir;
     const dataDir = mkdtempSync(join(tmpdir(), 'supersede-ipc-'));
@@ -14941,12 +15602,183 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
     }
   });
 
+  it.each([
+    { header: '1', admitted: true },
+    { header: undefined, admitted: false },
+  ])('admits options.workingDir on the connector-agent route only with the webhook working-directory header ($header)', async ({ header, admitted }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/trigger/webhook-agent`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...trustedHostHeaders('POST', '/api/trigger/webhook-agent', handle.port),
+          ...(header ? { [WEBHOOK_WORKING_DIR_HEADER]: header } : {}),
+        },
+        body: JSON.stringify({
+          trigger: { ...JSON.parse(workingDirTriggerBody), source: { type: 'webhook', connectorId: 'conn_workdir' } },
+          agent: { kind: 'cli', selectionKey: 'codex' },
+        }),
+      });
+      if (admitted) {
+        expect(response.status).toBe(500);
+        expect(await response.json()).toMatchObject({ errorCode: 'trigger_failed', error: 'Bot not registered: local_smoke' });
+      } else {
+        expect(response.status).toBe(403);
+        expect(await response.json()).toMatchObject({ errorCode: 'working_dir_not_allowed' });
+      }
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it.each([
+    { header: '1', admitted: true },
+    { header: undefined, admitted: false },
+  ])('admits the versioned webhook working-directory route only with its trusted marker ($header)', async ({ header, admitted }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    const path = '/api/trigger/webhook-working-dir';
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...trustedHostHeaders('POST', path, handle.port),
+          ...(header ? { [WEBHOOK_WORKING_DIR_HEADER]: header } : {}),
+        },
+        body: JSON.stringify({
+          trigger: JSON.parse(workingDirTriggerBody),
+          webhookWorkingDir: { deferred: true, root: '/tmp' },
+        }),
+      });
+      if (admitted) {
+        expect(response.status).toBe(500);
+        expect(await response.json()).toMatchObject({ errorCode: 'trigger_failed', error: 'Bot not registered: local_smoke' });
+      } else {
+        expect(response.status).toBe(403);
+        expect(await response.json()).toMatchObject({ errorCode: 'working_dir_not_allowed' });
+      }
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it.each([
+    { header: '1', expected: 400 },
+    { header: undefined, expected: 403 },
+  ])('requires the trusted marker and never treats an explicit null deferred candidate as absent ($header)', async ({ header, expected }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    registerBot({ larkAppId: 'local_smoke', larkAppSecret: 'fixture', cliId: 'codex', workingDir: process.cwd() });
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    const path = '/api/trigger/webhook-working-dir';
+    const trigger = JSON.parse(workingDirTriggerBody);
+    delete trigger.options.workingDir;
+    trigger.source = { type: 'webhook', connectorId: 'conn_workdir' };
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...trustedHostHeaders('POST', path, handle.port),
+          ...(header ? { [WEBHOOK_WORKING_DIR_HEADER]: header } : {}),
+        },
+        body: JSON.stringify({
+          trigger,
+          agent: { kind: 'cli', selectionKey: 'codex' },
+          webhookWorkingDir: { deferred: true, root: '/tmp', candidate: null },
+        }),
+      });
+      expect(response.status).toBe(expected);
+      expect(await response.json()).toMatchObject(expected === 400
+        ? { errorCode: 'bad_request', error: 'workingDir must be an absolute path' }
+        : { errorCode: 'working_dir_not_allowed' });
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it.each([
+    { header: '1', admitted: true },
+    { header: undefined, admitted: false },
+  ])('admits options.workingDir on the verified-user route only with the webhook working-directory header ($header)', async ({ header, admitted }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    const path = '/api/trigger/webhook-user';
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...trustedHostHeaders('POST', path, handle.port),
+          ...(header ? { [WEBHOOK_WORKING_DIR_HEADER]: header } : {}),
+        },
+        body: JSON.stringify({
+          ...JSON.parse(workingDirTriggerBody),
+          runAs: 'person@example.com',
+          source: { type: 'webhook', connectorId: 'conn_workdir' },
+          envelope: { format: 'botmux.webhook.v1', sourceName: 'fixture', trusted: false },
+        }),
+      });
+      if (admitted) {
+        expect(response.status).toBe(500);
+        expect(await response.json()).toMatchObject({ errorCode: 'trigger_failed', error: 'Bot not registered: local_smoke' });
+      } else {
+        expect(response.status).toBe(403);
+        expect(await response.json()).toMatchObject({ errorCode: 'working_dir_not_allowed' });
+      }
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it('ignores the webhook working-directory header on the unauthenticated core-only trigger route', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true, coreOnlyPublicRoutes: true });
+    setCoreOnlyReady();
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/trigger`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [WEBHOOK_WORKING_DIR_HEADER]: '1' },
+        body: workingDirTriggerBody,
+      });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ errorCode: 'working_dir_not_allowed' });
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
   const runAsTriggerBody = JSON.stringify({
     runAs: 'ou_person',
     source: { type: 'webhook' },
     target: { kind: 'turn', botId: 'local_smoke', sessionId: 'fixture-session' },
     instruction: 'Run the analysis',
     envelope: { sourceName: 'Example client', format: 'text', trusted: false },
+  });
+
+  const envTriggerBody = JSON.stringify({
+    source: { type: 'webhook' },
+    target: { kind: 'turn', botId: 'local_smoke' },
+    instruction: 'Run the analysis',
+    envelope: { sourceName: 'Example client', format: 'text', trusted: false },
+    options: { asyncReturnSessionId: true, env: { PROVIDER_API_KEY: 'fixture-credential', PROVIDER_REGION: 'example' } },
   });
 
   it('refuses runAs on the unauthenticated core-only public trigger route', async () => {
@@ -14989,6 +15821,7 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
   it.each([
     ['workingDir', workingDirTriggerBody, 'working_dir_not_allowed'],
     ['runAs', runAsTriggerBody, 'run_as_not_allowed'],
+    ['env', envTriggerBody, 'trigger_env_not_allowed'],
   ] as const)('rejects %s on the legacy ordinary route even with a trusted-host signature', async (_field, body, errorCode) => {
     setIpcAuthSecret(TEST_IPC_SECRET);
     setLarkAppId('local_smoke');
@@ -15008,6 +15841,31 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
     }
   });
 
+  it('rejects an invalid options.env map on the trusted-host trigger route with 400', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/trigger/host`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...trustedHostHeaders('POST', '/api/trigger/host', handle.port) },
+        body: JSON.stringify({
+          source: { type: 'webhook' },
+          target: { kind: 'turn', botId: 'local_smoke' },
+          instruction: 'Run the analysis',
+          envelope: { sourceName: 'Example client', format: 'text', trusted: false },
+          options: { asyncReturnSessionId: true, env: { CODEX_HOME: '/invalid' } },
+        }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ errorCode: 'bad_request' });
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
   it.each([
     ['unresolved', 'run_as_unresolved'],
     ['not_allowed', 'run_as_not_allowed'],
@@ -15017,7 +15875,7 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
     registerBot({ larkAppId: 'local_smoke', larkAppSecret: 'fixture', cliId: 'codex', workingDir: process.cwd() });
     handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
     const admission = vi.spyOn(runAsModule, 'resolveRunAs').mockResolvedValue({ ok: false, reason });
-    const inChat = vi.spyOn(groupsStore, 'isInChat').mockResolvedValue(true);
+    const inChat = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
     const previousSessions = workerPool.getActiveSessionsRegistry();
     const ds: any = { larkAppId: 'local_smoke', chatId: 'oc_runas_chat', chatType: 'group', scope: 'thread',
       session: { sessionId: 'runas-session', status: 'active', chatId: 'oc_runas_chat' } };
@@ -15034,6 +15892,55 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
     } finally {
       admission.mockRestore();
       inChat.mockRestore();
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it.each([
+    { endpoint: 'webhook-user', scope: '["oc_runas_chat"]', signed: true, expected: 403, identityOnly: true, errorCode: 'run_as_unresolved' },
+    { endpoint: 'webhook-user', scope: undefined, signed: true, expected: 403, identityOnly: false, errorCode: 'run_as_not_allowed' },
+    { endpoint: 'host', scope: '[]', signed: true, expected: 403, identityOnly: false, errorCode: 'run_as_not_allowed' },
+    { endpoint: 'webhook-user', scope: '[]', signed: false, expected: 401, identityOnly: false, errorCode: undefined },
+    { endpoint: 'webhook-user', scope: '[1]', signed: true, expected: 400, identityOnly: false, errorCode: 'bad_request' },
+    { endpoint: 'webhook-user', scope: '["oc_elsewhere"]', signed: true, expected: 403, identityOnly: false, errorCode: 'chat_not_allowed' },
+  ])('keeps connector admission on the authenticated scoped webhook route ($endpoint, $scope, $signed)', async ({ endpoint, scope, signed, expected, identityOnly, errorCode }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    registerBot({ larkAppId: 'local_smoke', larkAppSecret: 'fixture', cliId: 'codex', workingDir: process.cwd() });
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const ordinary = vi.spyOn(runAsModule, 'resolveRunAs').mockResolvedValue({ ok: false, reason: 'not_allowed' });
+    const webhook = vi.spyOn(runAsModule, 'resolveWebhookUserIdentity').mockResolvedValue({ ok: false, reason: 'unresolved' });
+    const inChat = vi.spyOn(groupsStore, 'botInChat').mockResolvedValue(true);
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    const ds: any = { larkAppId: 'local_smoke', chatId: 'oc_runas_chat', chatType: 'group', scope: 'thread',
+      session: { sessionId: 'runas-session', status: 'active', chatId: 'oc_runas_chat' } };
+    workerPool.setActiveSessionsRegistry(new Map([['oc_runas_chat:thread', ds]]));
+    const path = `/api/trigger/${endpoint}`;
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
+        method: 'POST', headers: {
+          'content-type': 'application/json',
+          ...(signed ? trustedHostHeaders('POST', path, handle.port) : {}),
+          ...(scope === undefined ? {} : { 'x-botmux-daemon-webhook-chat-scope': scope }),
+        },
+        body: JSON.stringify({ ...JSON.parse(runAsTriggerBody), source: { type: 'webhook', connectorId: 'conn_verified' },
+          envelope: { format: 'botmux.webhook.v1', sourceName: 'fixture', trusted: false },
+          target: { kind: 'turn', botId: 'local_smoke', sessionId: 'runas-session' } }),
+      });
+      expect(response.status).toBe(expected);
+      const result = await response.json();
+      if (errorCode) expect(result).toMatchObject({ errorCode });
+      else expect(result).toMatchObject({ error: 'unauthorized' });
+      if (identityOnly) {
+        expect(webhook).toHaveBeenCalledWith('local_smoke', 'ou_person');
+        expect(ordinary).not.toHaveBeenCalled();
+      } else {
+        expect(webhook).not.toHaveBeenCalled();
+        if (errorCode === 'run_as_not_allowed') expect(ordinary).toHaveBeenCalledTimes(1);
+        else expect(ordinary).not.toHaveBeenCalled();
+      }
+    } finally {
+      ordinary.mockRestore(); webhook.mockRestore(); inChat.mockRestore();
       workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
     }
   });
@@ -15469,6 +16376,24 @@ describe('PUT /api/bot-card-prefs — unified card tool visibility', () => {
         body: JSON.stringify({ replyCardNativeCot: 'true' }),
       });
       expect(invalidNative.status).toBe(400);
+
+      for (const showThinking of [false, true]) {
+        const saved = await fetch(url, {
+          method: 'PUT', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ cotShowThinking: showThinking }),
+        });
+        expect(saved.status).toBe(200);
+        expect(await saved.json()).toMatchObject({ ok: true, cotShowThinking: showThinking });
+        expect(getBot(appId).config.cotShowThinking !== false).toBe(showThinking);
+        const stored = loadBotConfigs()[0];
+        if (!showThinking) expect(stored.cotShowThinking).toBe(false);
+        else expect(stored.cotShowThinking).toBeUndefined();
+      }
+      const invalidShowThinking = await fetch(url, {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cotShowThinking: 'false' }),
+      });
+      expect(invalidShowThinking.status).toBe(400);
     } finally {
       if (handle) await handle.close();
       handle = null;
@@ -15527,17 +16452,27 @@ describe('PUT /api/bot-card-prefs — reply footer master and blocks', () => {
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
       const base = `http://127.0.0.1:${handle.port}`;
       const save = (body: unknown) => fetch(`${base}/api/bot-card-prefs`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-      const disabled = await save({ replyFooterEnabled: false, replyFooterUsage: false, showReplyTiming: true });
+      expect((await save({ replyFooterSession: 'true' })).status).toBe(400);
+      expect((await save({ replyFooterSession: true })).status).toBe(200);
+      const disabled = await save({ replyFooterEnabled: false, replyFooterConsole: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
       expect(disabled.status).toBe(200);
-      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterModel: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterSession: true, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect((await save({ replyFooterConsole: 'false' })).status).toBe(400);
+      expect((await save({ replyFooterEffortSource: 'false' })).status).toBe(400);
       const invalid = await save({ replyFooterEnabled: 'true', replyFooterModel: true });
       expect(invalid.status).toBe(400);
-      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterEnabled: false, replyFooterModel: false });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false });
       const enabled = await save({ replyFooterEnabled: true });
       expect(enabled.status).toBe(200);
       const readback = await (await fetch(`${base}/api/bot-default-oncall`)).json();
-      expect(readback).toMatchObject({ replyFooterModel: false, replyFooterUsage: false, showReplyTiming: true });
-      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterModel: false, replyFooterUsage: false, brandLabel: 'KEEP' });
+      expect(readback).toMatchObject({ replyFooterSession: true, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterConsole: false, replyFooterModel: false, replyFooterUsage: false, brandLabel: 'KEEP' });
+      expect((await save({ replyFooterSession: false })).status).toBe(200);
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterSession');
+      expect((await save({ replyFooterConsole: true })).status).toBe(200);
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterConsole');
+      expect((await save({ replyFooterEffortSource: true })).status).toBe(200);
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterEffortSource');
     } finally {
       if (handle) await handle.close();
       handle = null;

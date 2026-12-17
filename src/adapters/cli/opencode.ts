@@ -1,4 +1,5 @@
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { openDatabaseSyncNow } from '../../services/sqlite-compat.js';
 import { resolveCommand } from './registry.js';
@@ -72,6 +73,15 @@ export function isOpenCodeSessionId(value: string | undefined): value is string 
 
 function normaliseText(text: string): string {
   return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+// Prompt-only discovery needs a per-spawn capability, not just user text: a
+// delayed previous CLI generation can write the same <session_id> + user body.
+// The marker is appended to argv by this adapter and is never copied into a
+// deferred/queued prompt (resolveInitialPromptDelivery returns the original).
+const OPENCODE_OPENING_ATTEMPT_RE = /<botmux_opening_attempt>[0-9a-f]{32}<\/botmux_opening_attempt>$/;
+function createOpenCodeOpeningAttemptPrompt(initialPrompt: string): string {
+  return `${initialPrompt}\n\n<botmux_opening_attempt>${randomBytes(16).toString('hex')}</botmux_opening_attempt>`;
 }
 
 function textMatches(actual: string, expected: string): boolean {
@@ -172,6 +182,41 @@ function detectNewSubmit(
     }
     return { found: false };
   }, dbPath) ?? { found: false, unreadable: true };
+}
+
+// Unlike a submit recheck, --prompt starts a new root session. Require both
+// this worker's logical session and this physical spawn's unique attempt marker;
+// otherwise a same-text session from an earlier generation is indistinguishable
+// until after an incorrect first-attach-wins binding has already happened.
+export function findOpenCodeOpeningSession(
+  baseline: number,
+  content: string,
+  workingDir: string,
+  botmuxSessionId: string,
+): string | undefined {
+  const prompt = normaliseText(content);
+  const sessionMarker = `<session_id>${botmuxSessionId}</session_id>`;
+  if (!prompt.split('\n').includes(sessionMarker) || !OPENCODE_OPENING_ATTEMPT_RE.test(prompt)) return undefined;
+  return withDb(db => {
+    const rows = db.prepare(`
+      SELECT s.id AS sid, json_extract(p.data, '$.text') AS text
+      FROM session s JOIN part p ON p.session_id = s.id
+      WHERE s.time_created > ? AND s.parent_id IS NULL AND s.directory IN (?, ?)
+        AND p.message_id = (
+          SELECT m.id FROM message m WHERE m.session_id = s.id
+            AND json_extract(m.data, '$.role') = 'user' ORDER BY m.id LIMIT 1
+        )
+        AND json_extract(p.data, '$.type') = 'text'
+    `).all(baseline, workingDir, realpathSync(workingDir)) as { sid: string; text: string }[];
+    const matches = rows.filter(row => {
+      const text = normaliseText(row.text);
+      return text === prompt || (text.startsWith('[Directory Context: ') && text.endsWith('\n' + prompt));
+    });
+    // Count distinct sessions, not rows: one opening user message can carry
+    // several matching text parts, which must not look like two candidates.
+    const sids = new Set(matches.map(row => row.sid));
+    return sids.size === 1 ? [...sids][0] : undefined;
+  }) ?? undefined;
 }
 
 /** 提交验证轮询（writeInput 共用实现，opencode2 复用）：基线已由调用方采样，
@@ -323,6 +368,26 @@ export function isOpenCodeSessionBusy(
       // 之后数毫秒，该窗口概率极低，且即使误判也只多等一个探测周期、下一条 idle
       // 即可自愈，故保留严格大于（不用 >=）以免把刚闭合回合的收尾行重新判忙。
       const turnCutoff = lastIdle?.t ?? 0;
+
+      // V1 导入记录没有 idle。仅在全部消息可追溯到已完成的旧回合时放行；原生 V2 回合继续等待 idle。
+      if (!turnCutoff && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message'").get()) {
+        const nativeV2 = db.prepare(
+          "SELECT 1 FROM session_message m WHERE m.session_id=? AND m.type IN ('user','assistant') " +
+          "AND NOT EXISTS (SELECT 1 FROM message v1 WHERE v1.id=m.id AND v1.session_id=m.session_id) LIMIT 1"
+        ).get(cliSessionId);
+        const invalidLegacy = db.prepare('SELECT 1 FROM message WHERE session_id=? AND NOT json_valid(data) LIMIT 1').get(cliSessionId);
+        if (!nativeV2 && !invalidLegacy) {
+          const user = db.prepare("SELECT id FROM message WHERE session_id=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.role') END='user' ORDER BY time_created DESC, rowid DESC LIMIT 1").get(cliSessionId) as { id: string } | undefined;
+          const last = db.prepare("SELECT data FROM message WHERE session_id=? AND CASE WHEN json_valid(data) THEN json_extract(data,'$.role') END='assistant' ORDER BY time_created DESC, rowid DESC LIMIT 1").get(cliSessionId) as { data: string } | undefined;
+          const newest = db.prepare('SELECT MAX(time_updated) AS t FROM message WHERE session_id=?').get(cliSessionId) as { t?: number } | undefined;
+          if (user && last && (newest?.t ?? Date.now()) < freshBaseline) {
+            const terminal = JSON.parse(last.data);
+            if (terminal && typeof terminal === 'object' && terminal.parentID === user.id
+              && typeof terminal.time?.completed === 'number'
+              && (terminal.finish === 'stop' || terminal.error)) return false;
+          }
+        }
+      }
 
       // 第一步：纯结构性地判断回合是否尚未闭合，**不做任何时效筛选**。
       // 「回合是否结束」与「进程是否还活着」必须分开：前台长工具期间 DB 可以
@@ -574,6 +639,11 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
 
     launchNotice: () => launchNotice,
     launchResolution: () => launchResolution,
+    ...(runtime.id === 'opencode' ? {
+      prepareInitialPromptArg({ initialPrompt }: { initialPrompt: string }) {
+        return { initialPrompt: createOpenCodeOpeningAttemptPrompt(initialPrompt) };
+      },
+    } : {}),
     buildArgs({ sessionId, resume, resumeSessionId, initialPrompt, model, disableCliBypass, cliVersion }) {
       launchNotice = undefined;
       launchResolution = undefined;
@@ -692,11 +762,9 @@ export function createOpenCodeLikeAdapter(pathOverride: string | undefined, runt
 
       try {
         if (pty.sendText && pty.sendSpecialKeys) {
-          if (needsPaste && pty.pasteText) {
-            pty.pasteText(content);
-          } else {
-            pty.sendText(content);
-          }
+          const written = needsPaste && pty.pasteText ? pty.pasteText(content) : pty.sendText(content);
+          // A rejected (possibly partial) write must not be submitted.
+          if (written === false) throw new Error('opencode input write rejected');
           await delay(200);
           pty.sendSpecialKeys('Enter');
         } else {
