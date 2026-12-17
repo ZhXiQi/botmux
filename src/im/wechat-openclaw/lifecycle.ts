@@ -2,6 +2,7 @@ import { spawn, type StdioOptions } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveCliSpawn } from '../../core/self-spawn.js';
 import { wechatOpenclawAccountConfigFile, wechatOpenclawAccountsRoot, wechatOpenclawLogFile, wechatOpenclawPidFile } from './config.js';
 
 function usage(): void {
@@ -45,7 +46,7 @@ function readPid(file: string): number | undefined {
 
 function cliArgsForGateway(configFile: string): { command: string; args: string[] } {
   const cli = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'cli.js');
-  return { command: process.execPath, args: [cli, 'wechat-openclaw', '--config', configFile] };
+  return resolveCliSpawn(cli, ['wechat-openclaw', '--config', configFile]);
 }
 
 export async function runWechatOpenclawStart(args: string[]): Promise<number> {
